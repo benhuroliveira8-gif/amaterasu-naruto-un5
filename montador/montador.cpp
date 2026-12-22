@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -41,13 +42,15 @@ std::atomic<bool> g_cancel{false};
 namespace {
 
 constexpr const char *kVersion = AMATERASU_VERSAO;  // uma montagem interrompida de outra versao comeca de novo
+constexpr const char *kGame = "motor/un5.exe";
 constexpr const char *kElf = "SLES_556.05";
 constexpr const char *kElfHash = "20a43677397731a2a20899336d1165ace5b436906b9b89be90fb10f4558dd19d";
 constexpr std::uint32_t kWindow = 0x006C6D00;  // onde o jogo carrega as cenas
 struct Scene { const char *path; std::uint32_t crc; };
 constexpr Scene kScenes[] = {{"PRG/ADV.BIN", 0x7AA46D27}, {"PRG/BTL.BIN", 0xF68554B6}, {"PRG/ETC.BIN", 0x8368B262}};
 const fs::path kWork = "montagem_temp";
-const fs::path kLog = "montagem_log.txt";
+const fs::path kLog = "logs/montagem.log";
+const fs::path kBuilt = "motor/un5_versao.txt";  // escrito so quando a montagem termina
 
 // O clang de dentro do zig, chamado direto (sem o cache dele). As definicoes sao as mesmas com que o zig
 // monta a libc++ e as pecas prontas da pasta motor: nao mudar uma sem a outra (scripts/pacote_windows.sh).
@@ -200,7 +203,7 @@ void run_step(const std::string &command, const std::string &what) {
     if (run(command, log) == 0) return;
     std::error_code ec;
     fs::copy_file(log, kLog, fs::copy_options::overwrite_existing, ec);
-    fail(what + " falhou. Os detalhes estão em montagem_log.txt.");
+    fail(what + " falhou. Os detalhes estão em logs\\montagem.log.");
 }
 
 // ---------------------------------------------------------------- etapas
@@ -274,7 +277,7 @@ void compile_all(unsigned asked) {
                     if (!stop.exchange(true)) {
                         std::error_code ec;
                         fs::copy_file(log, kLog, fs::copy_options::overwrite_existing, ec);
-                        error = "A compilação de " + stem + " falhou. Os detalhes estão em montagem_log.txt.\nSe faltou memória, feche outros programas e abra o Montador de novo: ele continua de onde parou.";
+                        error = "A compilação de " + stem + " falhou. Os detalhes estão em logs\\montagem.log.\nSe faltou memória, feche outros programas e abra o Amaterasu de novo: ele continua de onde parou.";
                     }
                     break;
                 }
@@ -318,13 +321,23 @@ void link_game() {
         for (const auto &entry : fs::directory_iterator(folder)) list << entry.path().generic_string() << "\n";
     list.close();
     run_step("compilador\\zig.exe lld-link @" + (kWork / "ligar.rsp").generic_string(), "A junção final");
-    if (!MoveFileExA(fresh.c_str(), "un5.exe", MOVEFILE_REPLACE_EXISTING)) fail("Não consegui gravar o un5.exe. Se o jogo estiver aberto, feche e abra o Montador de novo.");
+    if (!MoveFileExA(fresh.c_str(), kGame, MOVEFILE_REPLACE_EXISTING)) fail("Não consegui gravar o jogo. Se o jogo estiver aberto, feche e abra o Amaterasu de novo.");
+}
+
+// A 1.0.0-beta gravava os caminhos na codificacao do Windows; agora tudo e UTF-8.
+void upgrade_config() {
+    std::ifstream in("config.ini", std::ios::binary);
+    const std::string text(std::istreambuf_iterator<char>(in), {});
+    in.close();
+    if (text.empty() || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0)) return;
+    std::ofstream("config.ini", std::ios::binary) << convert(text, 1252, CP_UTF8);
 }
 
 // Guarda onde estao a ISO e as texturas, sem mexer nas outras escolhas da pessoa.
 void write_config(const std::string &iso, const std::string &textures) {
     std::vector<std::pair<std::string, std::string>> wanted{{"disco=", iso}};
     if (!textures.empty()) wanted.insert(wanted.end(), {{"pacote_texturas=", textures}, {"texturas_hd=", "1"}});
+    upgrade_config();
     std::vector<std::string> lines;
     if (std::ifstream in("config.ini"); in)
         for (std::string line; std::getline(in, line);) {
@@ -396,6 +409,9 @@ void build(const std::string &iso, const std::string &textures, unsigned workers
     if (denied) fail("O Windows não deixa gravar nesta pasta.\nMova a pasta do Amaterasu para outro lugar, como a Área de Trabalho, e tente de novo.");
     std::ofstream(stamp) << kVersion << "\n";
 
+    fs::remove(kBuilt, denied);
+    fs::create_directories("logs", denied);
+
     g_progress.step = 1;
     Iso disc(iso);
     const Bytes elf = game_program(disc);
@@ -426,9 +442,103 @@ void build(const std::string &iso, const std::string &textures, unsigned workers
     link_game();
     fs::create_directories("save");
     write_config(iso, textures);
+    std::ofstream(kBuilt) << kVersion << "\n";
     std::error_code ec;
     if (!keep) fs::remove_all(kWork, ec);
     fs::remove(kLog, ec);
+    // a 1.0.0-beta deixava estes na pasta principal; agora tudo fica em motor
+    if (fs::exists("Montador.exe", ec))
+        for (const char *old_file : {"Montador.exe", "un5.exe", "SDL2.dll", "wgpu_native.dll", "log_jogo.txt"}) fs::remove(old_file, ec);
+}
+
+bool game_ready() {
+    std::error_code ec;
+    std::string built;
+    std::getline(std::ifstream(kBuilt) >> std::ws, built);
+    return built == kVersion && fs::exists(kGame, ec) && fs::exists(kElf, ec);
+}
+
+float progress_part() {
+    // quase todo o tempo e da compilacao: a barra acompanha ela
+    const int step = g_progress.step;
+    const std::size_t total = g_progress.total;
+    if (step < 3 || !total) return 0.01f * static_cast<float>(step);
+    return step == 3 ? 0.03f + 0.95f * static_cast<float>(g_progress.done) / static_cast<float>(total) : 0.99f;
+}
+
+// Abre o jogo e espera ele fechar, para quem nos abriu (launcher, atalho, Steam) saber que terminou.
+// O "Reiniciar agora" do menu troca de processo: por isso a espera e pelo grupo, nao so pelo primeiro.
+int play_game(const std::string &iso, bool skip_start_screen) {
+    if (!iso.empty()) write_config(iso, {});
+    if (skip_start_screen) SetEnvironmentVariableA("AMATERASU_JOGAR", "1");
+    STARTUPINFOA start{};
+    start.cb = sizeof start;
+    PROCESS_INFORMATION info{};
+    char command[] = "motor\\un5.exe";
+    if (!CreateProcessA(nullptr, command, nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr, &start, &info))
+        fail("Não consegui abrir o jogo. O antivírus pode ter bloqueado o arquivo motor\\un5.exe.");
+    AssignProcessToJobObject(g_job, info.hProcess);
+    AllowSetForegroundWindow(info.dwProcessId);
+    ResumeThread(info.hThread);
+    WaitForSingleObject(info.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(info.hProcess, &code);
+    CloseHandle(info.hThread);
+    CloseHandle(info.hProcess);
+    for (;;) {
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION left{};
+        if (!QueryInformationJobObject(g_job, JobObjectBasicAccountingInformation, &left, sizeof left, nullptr) || !left.ActiveProcesses) break;
+        Sleep(300);
+    }
+    return static_cast<int>(code);
+}
+
+// Montagem sem janela para o RecompLauncher: linhas "progress 0.4 Texto" e codigo de saida 0 quando da certo.
+static int prepare(const std::string &iso, const std::string &textures, unsigned workers, bool keep) {
+    const auto say = [](float part, const std::string &text) {
+        std::printf("progress %.3f %s\n", static_cast<double>(part), text.c_str());
+        std::fflush(stdout);
+    };
+    if (game_ready()) {
+        write_config(iso, textures);
+        say(1, "Already built");
+        return 0;
+    }
+    std::atomic<bool> finished{false};
+    std::thread reporter([&] {
+        const char *names[] = {"Starting", "Reading your disc", "Translating the game to C++", "Compiling", "Putting it together"};
+        std::string last;
+        for (int quiet = 0; !finished; ++quiet, Sleep(500)) {
+            const int step = std::clamp(g_progress.step.load(), 0, 4);
+            std::string text = names[step];
+            if (step == 3 && g_progress.minutes > 0) text += ", about " + std::to_string(g_progress.minutes) + " min left";
+            char line[160];
+            std::snprintf(line, sizeof line, "%.2f %s", static_cast<double>(progress_part()), text.c_str());
+            if (line == last && quiet < 60) continue;
+            last = line;
+            quiet = 0;
+            say(progress_part(), text);
+        }
+    });
+    std::string error;
+    try {
+        build(iso, textures, workers, keep);
+    } catch (const Failure &f) {
+        error = f.text;
+    } catch (const std::exception &e) {
+        error = show(e.what());
+    }
+    finished = true;
+    reporter.join();
+    if (error.empty()) {
+        say(1, "Ready to play");
+        return 0;
+    }
+    std::printf("error: %s\n", error.c_str());
+    std::fflush(stdout);
+    std::error_code ec;
+    if (!fs::exists(kLog, ec)) std::ofstream(kLog) << error << "\n";
+    return 1;
 }
 
 int main(int argc, char **argv) {
@@ -436,14 +546,17 @@ int main(int argc, char **argv) {
     GetModuleFileNameA(nullptr, self, sizeof self);
     std::string iso, textures;
     unsigned workers = 0;
-    bool keep = false, window = true;
+    bool keep = false, only_prepare = false, only_play = false, show_window = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--sem-janela") window = false;  // para testes e scripts: o resultado sai no texto e no codigo de saida
+        if (a == "--prepare") only_prepare = true;       // monta sem janela
+        else if (a == "--play") only_play = true;        // vai direto para o jogo
+        else if (a == "--montar") show_window = true;    // abre a janela mesmo com o jogo ja montado
         else if (a == "--manter") keep = true;
         else if (a == "--tarefas" && i + 1 < argc) workers = static_cast<unsigned>(std::atoi(argv[++i]));
-        else if (a == "--texturas" && i + 1 < argc) textures = argv[++i];
-        else iso = a;  // ISO arrastada para cima do Montador
+        else if (a.rfind("--texturas=", 0) == 0) textures = a.substr(11);
+        else if (a.rfind("--game=", 0) == 0) iso = a.substr(7);
+        else if (a.rfind("--", 0) != 0) iso = a, show_window = true;  // ISO arrastada para cima do Amaterasu
     }
     g_job = CreateJobObjectA(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
@@ -452,15 +565,12 @@ int main(int argc, char **argv) {
     std::error_code ec;
     if (!iso.empty()) iso = fs::absolute(iso, ec).lexically_normal().make_preferred().string();
     fs::current_path(fs::path(self).parent_path(), ec);
-    if (window) return run_window(iso);
+    if (only_prepare) return prepare(iso, textures, workers, keep);
+    if (show_window || !game_ready()) return run_window(iso);
     try {
-        build(iso, textures, workers, keep);
-        std::printf("Pronto\n");
-        return 0;
+        return play_game(iso, only_play || std::getenv("RECOMPLAUNCHER"));
     } catch (const Failure &f) {
-        std::printf("Nao deu certo: %s\n", f.text.c_str());
-    } catch (const std::exception &e) {
-        std::printf("Nao deu certo: %s\n", show(e.what()).c_str());
+        MessageBoxW(nullptr, fs::path(reinterpret_cast<const char8_t *>(f.text.c_str())).wstring().c_str(), L"Amaterasu", MB_OK | MB_ICONERROR);
+        return 1;
     }
-    return 1;
 }

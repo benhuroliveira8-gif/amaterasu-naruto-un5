@@ -1,0 +1,87 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Amaterasu - Naruto Shippuden: Ultimate Ninja 5",
+  "repo": "benhuroliveira8-gif/amaterasu-naruto-un5",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your disc image (.iso) of the European PlayStation 2 release, serial SLES-55605.",
+      "formats": [{ "type": "file", "extensions": ["iso"] }],
+      "check": { "iso9660": "SLES_556.05" }
+    }
+  ],
+  "prepare": {
+    "program": ["Amaterasu.exe"],
+    "args": ["--prepare", "--game={input:game}"],
+    "label": "Building the game from your disc",
+    "done": ["{install}/motor/un5.exe", "{install}/motor/un5_versao.txt"]
+  },
+  "start": {
+    "program": ["Amaterasu.exe"],
+    "args": ["--play", "--game={input:game}"]
+  },
+  "config": [
+    { "id": "main", "format": "ini", "file": [{ "path": "{install}/config.ini" }] }
+  ],
+  "settings": [
+    {
+      "id": "resolution", "label": "Resolution", "group": "Graphics",
+      "help": "What the game draws at. 1x is the console's own.",
+      "choices": [
+        { "label": "1x (PS2)", "set": { "graficos/resolucao_interna": "1" } },
+        { "label": "2x", "set": { "graficos/resolucao_interna": "2" } },
+        { "label": "3x", "set": { "graficos/resolucao_interna": "3" } },
+        { "label": "4x", "set": { "graficos/resolucao_interna": "4" } },
+        { "label": "5x", "set": { "graficos/resolucao_interna": "5" } }
+      ],
+      "defaults": { "graficos/resolucao_interna": "3" }
+    },
+    {
+      "id": "widescreen", "label": "Widescreen", "group": "Graphics",
+      "help": "Shows more of the scene on a 16:9 screen. The HUD gets a little wider.",
+      "choices": [
+        { "label": "16:9", "set": { "graficos/tela_16x9": "1" } },
+        { "label": "4:3", "set": { "graficos/tela_16x9": "0" } }
+      ],
+      "defaults": { "graficos/tela_16x9": "1" }
+    },
+    {
+      "id": "hd", "label": "HD Textures", "group": "Graphics",
+      "help": "Uses a PCSX2 texture pack, if you have one. Pick its folder in the game: F1, Graphics.",
+      "choices": [
+        { "label": "On", "set": { "graficos/texturas_hd": "1" } },
+        { "label": "Off", "set": { "graficos/texturas_hd": "0" } }
+      ],
+      "defaults": { "graficos/texturas_hd": "1" }
+    },
+    {
+      "id": "rate", "label": "Frame Rate", "group": "Graphics",
+      "help": "50 Hz is the European original. At 60 Hz the game runs about 20% faster.",
+      "choices": [
+        { "label": "60 Hz", "set": { "graficos/ritmo_60hz": "1" } },
+        { "label": "50 Hz (original speed)", "set": { "graficos/ritmo_60hz": "0" } }
+      ],
+      "defaults": { "graficos/ritmo_60hz": "1" }
+    },
+    {
+      "id": "window", "label": "Window", "group": "Display",
+      "choices": [
+        { "label": "Full Screen", "set": { "tela/modo_tela": "1" } },
+        { "label": "Windowed", "set": { "tela/modo_tela": "0" } }
+      ],
+      "defaults": { "tela/modo_tela": "1" }
+    },
+    {
+      "id": "volume", "label": "Volume", "group": "Audio",
+      "slider": { "key": "audio/volume", "min": 0, "max": 100, "step": 5, "format": "%.0f" },
+      "defaults": { "audio/volume": "100" }
+    }
+  ],
+  "saves": ["{install}/save"],
+  "folders": {
+    "saves": [{ "path": "{install}/save" }],
+    "logs": [{ "path": "{install}/logs" }]
+  },
+  "system": { "windows": { "version": "10" } }
+}

@@ -132,7 +132,7 @@ if(PS2_HOST_OBJECTS AND WIN32)
     add_executable(montador WIN32 montador/montador.cpp montador/janela.cpp montador/montador.rc
         third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
         third_party/imgui/imgui_widgets.cpp third_party/imgui/backends/imgui_impl_sdl2.cpp)
-    set_target_properties(montador PROPERTIES OUTPUT_NAME Montador)
+    set_target_properties(montador PROPERTIES OUTPUT_NAME Amaterasu)
     target_include_directories(montador PRIVATE third_party/imgui)
     target_compile_definitions(montador PRIVATE SDL_MAIN_HANDLED)
     target_compile_options(montador PRIVATE -U_WIN32_WINNT -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00)

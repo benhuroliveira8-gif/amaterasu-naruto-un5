@@ -81,7 +81,7 @@ static void restart_self() {
     for (const char *name : {"PS2_SCALE", "PN_TEX_HD"}) _putenv_s(name, "");
     _putenv_s("AMATERASU_JOGAR", "1");  // ja passou pela tela inicial
     std::fflush(stderr);
-    std::fclose(stderr);  // solta o log_jogo.txt
+    std::fclose(stderr);  // solta o log
     wchar_t path[MAX_PATH];
     if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) return;
     STARTUPINFOW si{};
@@ -136,9 +136,16 @@ int main(int argc, char **argv) {
         std::error_code ec;
         std::filesystem::current_path(std::u8string(reinterpret_cast<const char8_t *>(base)), ec);  // o SDL devolve UTF-8
         SDL_free(base);
+        // montado pelo Amaterasu.exe o jogo fica em motor/, e os dados (config.ini, save, capturas) na pasta de cima
+        if (std::filesystem::exists("../Amaterasu.exe", ec)) std::filesystem::current_path("..", ec);
     }
-    const bool direct = argc < 2;  // aberto sem argumentos (atalho): usa o config.ini e grava o log em log_jogo.txt
-    if (direct) std::freopen("log_jogo.txt", "w", stderr);
+    const bool direct = argc < 2;  // aberto sem argumentos (atalho): usa o config.ini e grava o log em logs/jogo.log
+    if (direct) {
+        std::error_code ec;
+        std::filesystem::create_directories("logs", ec);
+        std::filesystem::rename("logs/jogo.log", "logs/jogo_anterior.log", ec);
+        std::freopen("logs/jogo.log", "w", stderr);
+    }
     pn_menu::load();
 #else
     const bool direct = false;

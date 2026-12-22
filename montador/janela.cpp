@@ -194,13 +194,8 @@ void check_worker() {
     if (g_close_after) g_quit = true;
 }
 
-void play() {
-    if (reinterpret_cast<INT_PTR>(ShellExecuteA(owner(), "open", "un5.exe", nullptr, nullptr, SW_SHOWNORMAL)) > 32) g_quit = true;
-    else {
-        g_failure = "Não consegui abrir o un5.exe. O antivírus pode ter bloqueado o arquivo.";
-        g_page = Page::error;
-    }
-}
+bool g_play = false;  // fecha a janela e abre o jogo
+void play() { g_play = g_quit = true; }
 
 // ---------------- telas ----------------
 void colored(const ImVec4 &color, const std::string &text) {
@@ -274,7 +269,7 @@ void page_setup() {
     if (main_button("Montar o jogo")) start_build();
     ImGui::EndDisabled();
     std::error_code ec;
-    if (std::filesystem::exists("un5.exe", ec)) {
+    if (game_ready()) {
         ImGui::SameLine();
         if (ImGui::Button("Jogar (já montado)", ImVec2(0, ImGui::GetFrameHeight() * 1.35f))) play();
     }
@@ -289,8 +284,7 @@ void page_building() {
         colored(i < step ? kGreen : i == step ? kOrange : kGray, line);
     }
     ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.6f));
-    // quase todo o tempo e da compilacao: a barra acompanha ela
-    const float part = step < 3 || !total ? 0.01f * step : step == 3 ? 0.02f + 0.96f * static_cast<float>(done) / static_cast<float>(total) : 0.99f;
+    const float part = progress_part();
     const std::string percent = std::to_string(static_cast<int>(part * 100)) + "%";
     ImGui::ProgressBar(part, ImVec2(-FLT_MIN, ImGui::GetFrameHeight() * 1.2f), percent.c_str());
     std::string note = "Calculando o tempo...";
@@ -310,7 +304,7 @@ void page_done() {
     ImGui::PopFont();
     ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.4f));
     ImGui::PushTextWrapPos(0);
-    ImGui::TextUnformatted("Da próxima vez, abra direto o un5.exe desta pasta.");
+    ImGui::TextUnformatted("Da próxima vez, o Amaterasu.exe já abre o jogo direto.");
     ImGui::TextUnformatted(g_pack.empty() ? "Não apague a ISO: o jogo lê os dados dela." : "Não apague a ISO nem a pasta de texturas: o jogo lê os dados delas.");
     ImGui::TextUnformatted("No jogo, F1 abre as configurações: resolução, tela, som e controles.");
     ImGui::PopTextWrapPos();
@@ -329,9 +323,9 @@ void page_error() {
     to_bottom();
     if (main_button("Voltar")) g_page = Page::setup;
     std::error_code ec;
-    if (std::filesystem::exists("montagem_log.txt", ec)) {
+    if (std::filesystem::exists("logs/montagem.log", ec)) {
         ImGui::SameLine();
-        if (ImGui::Button("Ver os detalhes", ImVec2(0, ImGui::GetFrameHeight() * 1.35f))) ShellExecuteA(owner(), "open", "montagem_log.txt", nullptr, nullptr, SW_SHOWNORMAL);
+        if (ImGui::Button("Ver os detalhes", ImVec2(0, ImGui::GetFrameHeight() * 1.35f))) ShellExecuteA(owner(), "open", "logs\\montagem.log", nullptr, nullptr, SW_SHOWNORMAL);
     }
 }
 
@@ -396,7 +390,7 @@ int run_window(std::string iso) {
     SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
-        MessageBoxA(nullptr, SDL_GetError(), "Amaterasu - Montador", MB_OK | MB_ICONERROR);
+        MessageBoxA(nullptr, SDL_GetError(), "Projeto Amaterasu Naruto UN5", MB_OK | MB_ICONERROR);
         return 1;
     }
     float dpi = 96.0f;
@@ -404,11 +398,11 @@ int run_window(std::string iso) {
     SDL_Rect area{0, 0, 1280, 720};
     SDL_GetDisplayUsableBounds(0, &area);
     const float scale = std::clamp(std::min({dpi / 96.0f, area.w * 0.95f / 760.0f, area.h * 0.90f / 480.0f}), 0.75f, 4.0f);
-    g_window = SDL_CreateWindow("Amaterasu - Montador", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, static_cast<int>(760 * scale), static_cast<int>(480 * scale), SDL_WINDOW_ALLOW_HIGHDPI);
+    g_window = SDL_CreateWindow("Projeto Amaterasu Naruto UN5", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, static_cast<int>(760 * scale), static_cast<int>(480 * scale), SDL_WINDOW_ALLOW_HIGHDPI);
     if (g_window) g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_PRESENTVSYNC);
     if (g_window && !g_renderer) g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
     if (!g_renderer) {
-        MessageBoxA(nullptr, SDL_GetError(), "Amaterasu - Montador", MB_OK | MB_ICONERROR);
+        MessageBoxA(nullptr, SDL_GetError(), "Projeto Amaterasu Naruto UN5", MB_OK | MB_ICONERROR);
         return 1;
     }
     ImGui::CreateContext();
@@ -453,5 +447,11 @@ int run_window(std::string iso) {
         frame();
     }
     SDL_Quit();
-    return 0;
+    if (!g_play) return 0;
+    try {
+        return play_game({}, true);
+    } catch (const Failure &f) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Amaterasu", f.text.c_str(), nullptr);
+        return 1;
+    }
 }

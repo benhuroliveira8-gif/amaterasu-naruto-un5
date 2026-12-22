@@ -49,9 +49,9 @@ ninja -C "$build" ps2runtime ps2host eerecomp vurecomp montador
 
 p="$OUT/Amaterasu"
 mkdir -p "$p/motor/obj" "$p/motor/lib" "$p/motor/sistema" "$p/creditos"
-cp "$build/Montador.exe" "$ROOT/montador/LEIA-ME.txt" "$p/"
-cp "$SDL/bin/SDL2.dll" "$p/"
-cp "$WGPU/lib/wgpu_native.dll" "$p/"
+cp "$build/Amaterasu.exe" "$ROOT/montador/LEIA-ME.txt" "$ROOT/montador/README.txt" "$ROOT/montador/recomplauncher.json" "$p/"
+cp "$SDL/bin/SDL2.dll" "$p/motor/"
+cp "$WGPU/lib/wgpu_native.dll" "$p/motor/"
 cp "$build/eerecomp.exe" "$build/vurecomp.exe" "$ROOT/montador/vu1_receita.txt" "$p/motor/"
 cp -r "$ROOT/runtime/include" "$p/motor/include"
 cp "$build/libps2runtime.a" "$SDL/lib/libSDL2.dll.a" "$WGPU/lib/libwgpu_native.dll.a" "$p/motor/lib/"
@@ -75,5 +75,6 @@ cp "$ROOT/LICENSE" "$p/creditos/LICENSE_PS2_Web_Recomp.txt"
 cp "$ROOT/third_party/imgui/LICENSE.txt" "$p/creditos/LICENSE_Dear_ImGui.txt"
 cp "$ROOT/third_party/xxhash/LICENSE" "$p/creditos/LICENSE_xxHash.txt"
 cp "$ROOT/montador/licencas/"* "$p/creditos/"
-(cd "$OUT" && zip -q -r -9 Amaterasu_Montador.zip Amaterasu)
-sha256sum "$OUT/Amaterasu_Montador.zip"
+VERSION=$(sed -n 's/.*AMATERASU_VERSAO "\(.*\)"/\1/p' "$ROOT/host/versao.hpp")
+(cd "$OUT" && zip -q -r -9 "Amaterasu-$VERSION-Windows-x64.zip" Amaterasu)
+sha256sum "$OUT/Amaterasu-$VERSION-Windows-x64.zip"

@@ -24,4 +24,7 @@ void check_iso(const std::string &path);         // lanca Failure se nao for o d
 bool is_texture_pack(const std::string &dir);
 void build(const std::string &iso, const std::string &textures, unsigned workers, bool keep);
 void cancel_build();
+bool game_ready();                                // montado, e por esta versao
+float progress_part();                           // de 0 a 1
+int play_game(const std::string &iso, bool skip_start_screen);  // espera o jogo fechar
 int run_window(std::string iso);

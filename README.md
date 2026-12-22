@@ -7,13 +7,15 @@ O código do jogo é traduzido para C++ e compilado, em vez de emulado.
 > Você precisa do seu próprio disco original, e a tradução é feita no seu computador.
 > Projeto sem fins lucrativos e sem ligação com os donos do jogo ou da marca.
 
+**English:** an unofficial fan-made Windows port of Naruto Shippuden: Ultimate Ninja 5. No game files included: open `Amaterasu.exe`, pick the unmodified `.iso` of your own European disc (SLES-55605), and it builds the game on your PC. Menus are in Portuguese for now. Bug reports in English are welcome.
+
 > **Versão beta.** Pode ter defeitos, e nem toda cópia do disco foi testada. Se algo falhar, conte em *Issues*.
 
 ## Como jogar (Windows 10/11, 64 bits)
-1. Baixe o `Amaterasu_Montador.zip` na página de versões e extraia a pasta inteira.
-2. Abra o `Montador.exe` e escolha a ISO do seu disco europeu (SLES-55605, sem modificações).
+1. Baixe o `Amaterasu-*-Windows-x64.zip` na [página de versões](https://github.com/benhuroliveira8-gif/amaterasu-naruto-un5/releases) e extraia a pasta inteira.
+2. Abra o `Amaterasu.exe` e escolha a ISO do seu disco europeu (SLES-55605, sem modificações).
 3. Espere a montagem. É demorada, mas só acontece uma vez, e continua de onde parou se for fechada.
-4. Abra o `un5.exe`.
+4. Clique em **Jogar agora**. Da próxima vez, o mesmo `Amaterasu.exe` já abre o jogo.
 
 Não precisa instalar compilador nem Python: vai tudo na pasta. Mais detalhes no `LEIA-ME.txt`.
 Se a imagem falhar por causa do driver, defina a variável de ambiente `AMATERASU_GPU` como `vulkan` ou `dx12`.
@@ -23,22 +25,22 @@ Extraia o pacote novo por cima da pasta antiga e monte de novo. O save e as conf
 As mudanças de cada versão estão em [NOVIDADES.md](NOVIDADES.md).
 
 ### Achou um defeito?
-Aperte **F9** na hora e abra uma *issue* com a imagem da pasta `capturas` e o `log_jogo.txt`.
-**Não envie** `estado.bin`, `un5.exe`, ISO ou texturas: contêm partes do jogo e serão apagados.
+Aperte **F9** na hora e abra uma *issue* com a imagem da pasta `capturas` e o `logs/jogo.log`.
+**Não envie** `estado.bin`, `motor/un5.exe`, ISO ou texturas: contêm partes do jogo e serão apagados.
 
 ## Como funciona a montagem
-O Montador confere o disco, traduz o código do jogo (EE e VU1) para C++, compila com o clang que vem no Zig
+O Amaterasu confere o disco, traduz o código do jogo (EE e VU1) para C++, compila com o clang que vem no Zig
 e junta com o motor já pronto. O arquivo `montador/vu1_receita.txt` só tem posições e tamanhos dentro do
 executável do disco, sem código do jogo.
 
 ## Para desenvolvedores
-O pacote do Montador é gerado no Linux com `scripts/pacote_windows.sh` (as dependências estão no começo do arquivo).
+O pacote é gerado no Linux com `scripts/pacote_windows.sh` (as dependências estão no começo do arquivo).
 
 ## Recursos
 - Resolução interna de 1x a 5x e suavização de bordas
 - Tela 16:9 e ritmo de 60 ou 50 Hz
 - Menu de configurações no jogo (F1): gráficos, tela, áudio e controles
-- Suporte a pacotes de texturas HD no formato do PCSX2 (baixados à parte; o Montador e o menu F1 pedem a pasta)
+- Suporte a pacotes de texturas HD no formato do PCSX2 (baixados à parte; a janela inicial e o menu F1 pedem a pasta)
 
 ## Problemas conhecidos
 - Raramente podem aparecer listras na imagem ou pequenos defeitos nas legendas
