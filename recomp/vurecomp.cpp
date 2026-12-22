@@ -522,10 +522,21 @@ std::string generate(const Program &p, std::string &name) {
             bool out = false;
             for (std::int64_t s : successors(pc)) out = out || s < 0 || !in.count(static_cast<std::uint32_t>(s)) || live_in[static_cast<std::uint32_t>(s)];
             const std::uint32_t hi = word(p.code, pc + 4);
+            // [Amaterasu] The flags of this instruction are visible four cycles later, so an older write still matters to a
+            // reader up to three instructions away along any path, back edges included: UN5's shadow program ends
+            // its loop with ADDs whose sign an FMAND reads at the top of the next pass.
             bool reader_near = false;
-            for (std::uint32_t k = 1; k <= 3; ++k) {
-                const std::uint32_t q = (pc + 8u * k) & kMask;
-                if (in.count(q) && (lowers[q].reads_flags || lowers[q].branch || lowers[q].jump)) reader_near = true;
+            std::vector<std::uint32_t> front{pc};
+            for (int k = 1; k <= 3 && !reader_near; ++k) {
+                std::vector<std::uint32_t> next;
+                for (const std::uint32_t at : front)
+                    for (const std::int64_t to : successors(at)) {
+                        if (to < 0 || !in.count(static_cast<std::uint32_t>(to))) continue;
+                        const auto q = static_cast<std::uint32_t>(to);
+                        if (lowers[q].reads_flags || lowers[q].branch || lowers[q].jump) reader_near = true;
+                        next.push_back(q);
+                    }
+                front = std::move(next);
             }
             const bool kills = upper_sets_flags(hi) && !reader_near;
             const bool v = lowers[pc].reads_flags || (!kills && out);
@@ -647,7 +658,9 @@ int main(int argc, char **argv) {
     }
     const fs::path in_dir = argv[1], out_dir = argv[2];
     std::vector<Program> programs;
-    for (const auto &e : fs::directory_iterator(in_dir)) {
+    std::vector<fs::directory_entry> inputs(fs::directory_iterator(in_dir), fs::directory_iterator{});
+    std::sort(inputs.begin(), inputs.end());  // a mesma saida em qualquer sistema
+    for (const auto &e : inputs) {
         if (e.path().extension() != ".bin") continue;
         unsigned long long key = 0;
         unsigned entry = 0;

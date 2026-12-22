@@ -81,14 +81,19 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
     add_custom_command(OUTPUT "${PS2_BLIT_WGSL}"
         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/blit.wgsl -DOUT=${PS2_BLIT_WGSL} -DNAME=kBlitShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
         DEPENDS runtime/src/gs/gpu/blit.wgsl cmake/embed.cmake)
-    target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}")
+    target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/pn_texdump.cpp runtime/src/gs/pn_texhash.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}")
     target_compile_definitions(ps2runtime PUBLIC PS2_GPU)
     if(EMSCRIPTEN)
         target_compile_options(ps2runtime PUBLIC --use-port=emdawnwebgpu)
         target_link_options(ps2runtime PUBLIC --use-port=emdawnwebgpu)
     else()
         target_include_directories(ps2runtime PRIVATE "${PS2_WGPU_DIR}/include")
-        target_link_libraries(ps2runtime PUBLIC "${PS2_WGPU_DIR}/lib/libwgpu_native.a" dl pthread m)
+        if(WIN32)
+            # [Projeto N] Windows (mingw): wgpu-native como DLL
+            target_link_libraries(ps2runtime PUBLIC "${PS2_WGPU_DIR}/lib/libwgpu_native.dll.a")
+        else()
+            target_link_libraries(ps2runtime PUBLIC "${PS2_WGPU_DIR}/lib/libwgpu_native.a" dl pthread m)
+        endif()
         if(APPLE)
             target_link_libraries(ps2runtime PUBLIC "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework CoreFoundation" "-framework IOKit" "-framework IOSurface" objc)
         endif()
@@ -108,6 +113,32 @@ if(PS2_BUILD_TESTS AND NOT EMSCRIPTEN)
     if(Python3_Interpreter_FOUND)
         add_test(NAME gt3_core COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/gt3_core_test.py")
     endif()
+endif()
+
+# Pecas do Montador para Windows (scripts/pacote_windows.sh): tudo menos o codigo traduzido do jogo,
+# que cada pessoa gera no proprio computador.
+option(PS2_HOST_OBJECTS "Build the game-independent objects and the Windows builder" OFF)
+if(PS2_HOST_OBJECTS AND WIN32)
+    enable_language(RC)
+    find_package(SDL2 REQUIRED)
+    add_library(ps2host OBJECT host/main.cpp host/window.cpp host/pn_menu.cpp host/res/un5.rc
+        third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
+        third_party/imgui/imgui_widgets.cpp third_party/imgui/backends/imgui_impl_sdl2.cpp
+        third_party/imgui/backends/imgui_impl_wgpu.cpp)
+    target_include_directories(ps2host PRIVATE third_party/imgui "${PS2_WGPU_DIR}/include")
+    target_compile_definitions(ps2host PRIVATE PS2_WINDOW IMGUI_IMPL_WEBGPU_BACKEND_WGPU)
+    target_compile_options(ps2host PRIVATE -U_WIN32_WINNT -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00)
+    target_link_libraries(ps2host PRIVATE ps2runtime SDL2::SDL2)
+    add_executable(montador WIN32 montador/montador.cpp montador/janela.cpp montador/montador.rc
+        third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
+        third_party/imgui/imgui_widgets.cpp third_party/imgui/backends/imgui_impl_sdl2.cpp)
+    set_target_properties(montador PROPERTIES OUTPUT_NAME Montador)
+    target_include_directories(montador PRIVATE third_party/imgui)
+    target_compile_definitions(montador PRIVATE SDL_MAIN_HANDLED)
+    target_compile_options(montador PRIVATE -U_WIN32_WINNT -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00)
+    # SDL embutido: o Montador precisa abrir (e explicar o problema) mesmo se a pasta estiver incompleta
+    target_link_libraries(montador PRIVATE SDL2::SDL2-static bcrypt comdlg32 shell32 ole32)
+    target_link_options(montador PRIVATE -s)
 endif()
 
 if(PS2_GENERATED)
@@ -142,6 +173,11 @@ if(PS2_GENERATED)
 
     add_executable(ps2run host/main.cpp)
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
+    if(WIN32)
+        # [Projeto N] icone do executavel (o SDL usa o 1o icone do .exe na janela e na barra de tarefas)
+        enable_language(RC)
+        target_sources(ps2run PRIVATE host/res/un5.rc)
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         target_sources(ps2run PRIVATE host/profile.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)
@@ -151,5 +187,16 @@ if(PS2_GENERATED)
         target_sources(ps2run PRIVATE host/window.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
         target_link_libraries(ps2run PRIVATE SDL2::SDL2)
+        # [Projeto N] menu de configuracoes (Dear ImGui, MIT) desenhado por cima da imagem pela WebGPU
+        target_sources(ps2run PRIVATE host/pn_menu.cpp
+            third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
+            third_party/imgui/imgui_widgets.cpp third_party/imgui/backends/imgui_impl_sdl2.cpp
+            third_party/imgui/backends/imgui_impl_wgpu.cpp)
+        target_include_directories(ps2run PRIVATE third_party/imgui "${PS2_WGPU_DIR}/include")
+        target_compile_definitions(ps2run PRIVATE IMGUI_IMPL_WEBGPU_BACKEND_WGPU)
+        if(WIN32)
+            # os cabecalhos do SDL baixam a versao do Windows para 2003, o que desliga std::mutex/condition_variable do mingw
+            target_compile_definitions(ps2run PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+        endif()
     endif()
 endif()

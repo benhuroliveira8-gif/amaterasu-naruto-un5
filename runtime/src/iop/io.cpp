@@ -142,8 +142,26 @@ void def(const char *library, std::uint32_t index, const char *name, std::functi
 void install_io() {
     io::reset();
     register_hle_library("ioman", 0x0104);
-    def("ioman", 4, "open", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(io::open(ram_string(arg(c, 0)), arg(c, 1))); });
-    def("ioman", 5, "close", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(io::close(static_cast<int>(arg(c, 0)))); });
+    // [Projeto N] rastreio das primeiras aberturas/fechamentos pelo IOP (diagnostico do UN5)
+    static int s_pn_io_trace = 0;
+    def("ioman", 4, "open", [](Cpu &c) {
+        const std::string path = ram_string(arg(c, 0));
+        const int fd = io::open(path, arg(c, 1));
+        if (s_pn_io_trace++ < 20) std::fprintf(stderr, "[pn-io] iop open %s flags 0x%X -> %d (ra 0x%08X)\n", path.c_str(), arg(c, 1), fd, c.r[31]);
+        c.r[2] = static_cast<std::uint32_t>(fd);
+    });
+    def("ioman", 5, "close", [](Cpu &c) {
+        // [Projeto N] o ioman antigo (IOPRP300) devolve o proprio descritor quando o close da
+        // certo; o sndbase do UN5 confere "close(fd) == fd" e, se nao for, imprime "file close
+        // error!" e tenta de novo para sempre (travava a carga da luta).
+        const int fd = static_cast<int>(arg(c, 0));
+        const int r = io::close(fd);
+        if (r < 0) {
+            static int s_pn_bad_close = 0;
+            if (s_pn_bad_close++ < 20) std::fprintf(stderr, "[pn-io] iop close de descritor desconhecido %d (ra 0x%08X)\n", fd, c.r[31]);
+        }
+        c.r[2] = static_cast<std::uint32_t>(fd);
+    });
     def("ioman", 6, "read", [](Cpu &c) {
         std::vector<std::uint8_t> buffer(arg(c, 2));
         const int n = io::read(static_cast<int>(arg(c, 0)), buffer.data(), arg(c, 2));

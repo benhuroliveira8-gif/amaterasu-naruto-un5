@@ -1,0 +1,466 @@
+// Montador do Projeto Amaterasu: gera o un5.exe no computador da pessoa, a partir do disco dela.
+// Le a ISO, traduz o codigo do jogo para C++ e compila com o compilador portatil que vem junto.
+// Nada do jogo acompanha este programa.
+#include "montador.hpp"
+#include "../host/versao.hpp"
+
+#include <windows.h>
+#include <bcrypt.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+using Bytes = std::vector<std::uint8_t>;
+
+static std::string convert(const std::string &text, UINT from, UINT to) {
+    std::wstring wide(text.size() + 1, L'\0');
+    wide.resize(static_cast<std::size_t>(MultiByteToWideChar(from, 0, text.data(), static_cast<int>(text.size()), wide.data(), static_cast<int>(wide.size()))));
+    std::string utf8(wide.size() * 3 + 1, '\0');
+    utf8.resize(static_cast<std::size_t>(WideCharToMultiByte(to, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(), static_cast<int>(utf8.size()), nullptr, nullptr)));
+    return utf8;
+}
+
+std::string show(const std::string &text) { return convert(text, CP_ACP, CP_UTF8); }
+std::string from_utf8(const std::string &text) { return convert(text, CP_UTF8, CP_ACP); }
+
+Progress g_progress;
+std::atomic<bool> g_cancel{false};
+
+namespace {
+
+constexpr const char *kVersion = AMATERASU_VERSAO;  // uma montagem interrompida de outra versao comeca de novo
+constexpr const char *kElf = "SLES_556.05";
+constexpr const char *kElfHash = "20a43677397731a2a20899336d1165ace5b436906b9b89be90fb10f4558dd19d";
+constexpr std::uint32_t kWindow = 0x006C6D00;  // onde o jogo carrega as cenas
+struct Scene { const char *path; std::uint32_t crc; };
+constexpr Scene kScenes[] = {{"PRG/ADV.BIN", 0x7AA46D27}, {"PRG/BTL.BIN", 0xF68554B6}, {"PRG/ETC.BIN", 0x8368B262}};
+const fs::path kWork = "montagem_temp";
+const fs::path kLog = "montagem_log.txt";
+
+// O clang de dentro do zig, chamado direto (sem o cache dele). As definicoes sao as mesmas com que o zig
+// monta a libc++ e as pecas prontas da pasta motor: nao mudar uma sem a outra (scripts/pacote_windows.sh).
+constexpr const char *kCompiler =
+    "compilador\\zig.exe clang --no-default-config --target=x86_64-w64-windows-gnu -std=c++20 -O3 -DNDEBUG -DPS2_GPU -w"
+    " -nostdinc -nostdinc++ -isystem compilador/lib/libcxx/include -isystem compilador/lib/libcxxabi/include -isystem compilador/lib/include"
+    " -isystem compilador/lib/libc/include/any-windows-any -isystem compilador/lib/libunwind/include"
+    " -D__MSVCRT_VERSION__=0xE00 -D_WIN32_WINNT=0x0a00 -D__CRT__NO_INLINE -D_LIBCPP_ABI_VERSION=1 -D_LIBCPP_ABI_NAMESPACE=__1"
+    " -D_LIBCPP_HAS_THREADS=1 -D_LIBCPP_HAS_MONOTONIC_CLOCK -D_LIBCPP_HAS_TERMINAL -D_LIBCPP_HAS_MUSL_LIBC=0"
+    " -D_LIBCXXABI_DISABLE_VISIBILITY_ANNOTATIONS -D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS -D_LIBCPP_HAS_VENDOR_AVAILABILITY_ANNOTATIONS=0"
+    " -D_LIBCPP_HAS_FILESYSTEM=1 -D_LIBCPP_HAS_RANDOM_DEVICE -D_LIBCPP_HAS_LOCALIZATION -D_LIBCPP_HAS_UNICODE -D_LIBCPP_HAS_WIDE_CHARACTERS"
+    " -D_LIBCPP_HAS_NO_STD_MODULES -D_LIBCPP_PSTL_BACKEND_SERIAL -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE"
+    " -D_LIBCPP_ASSERTION_SEMANTIC_DEFAULT=_LIBCPP_ASSERTION_SEMANTIC_IGNORE";
+
+HANDLE g_job = nullptr;
+
+[[noreturn]] void fail(const std::string &text) { throw Failure{text}; }
+
+void write_file(const fs::path &path, const Bytes &data) {
+    if (path.has_parent_path()) fs::create_directories(path.parent_path());
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+    out.close();
+    if (!out) fail("Não consegui gravar " + path.string() + ". O disco está cheio ou a pasta é protegida?");
+}
+
+std::string sha256(const Bytes &data) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    UCHAR digest[32] = {};
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) fail("SHA-256 indisponível neste Windows.");
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    const bool ok = BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0 &&
+                    BCryptHashData(hash, const_cast<PUCHAR>(data.data()), static_cast<ULONG>(data.size()), 0) == 0 &&
+                    BCryptFinishHash(hash, digest, 32, 0) == 0;
+    if (hash) BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    if (!ok) fail("Falha ao calcular o SHA-256.");
+    std::string text;
+    char part[3];
+    for (UCHAR b : digest) { std::snprintf(part, sizeof part, "%02x", b); text += part; }
+    return text;
+}
+
+std::uint32_t crc32(const Bytes &data) {
+    std::uint32_t crc = ~0u;
+    for (std::uint8_t b : data) {
+        crc ^= b;
+        for (int i = 0; i < 8; ++i) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+// ---------------------------------------------------------------- disco (ISO 9660)
+class Iso {
+public:
+    explicit Iso(const std::string &path) : in_(path, std::ios::binary) {
+        if (!in_) fail("Não consegui abrir a imagem do disco:\n" + show(path));
+        in_.seekg(0, std::ios::end);
+        size_ = static_cast<std::uint64_t>(in_.tellg());
+        const Bytes pvd = at(16 * 2048ull, 2048);
+        if (std::memcmp(pvd.data(), "\x01" "CD001", 6) != 0)
+            fail("Este arquivo não é uma imagem ISO de disco.\nSe for .chd, .cso, .zip ou .7z, converta ou extraia para .iso primeiro.");
+        root_ = le(pvd, 158);
+        root_size_ = le(pvd, 166);
+    }
+
+    Bytes file(const std::string &path) {
+        std::uint32_t sector = root_, size = root_size_;
+        std::stringstream parts(path);
+        std::string part;
+        while (std::getline(parts, part, '/'))
+            if (!find(sector, size, part)) fail("O disco não tem o arquivo " + path + ".\nO Amaterasu só funciona com a versão europeia, SLES-55605.");
+        return at(sector * 2048ull, size);
+    }
+
+private:
+    static std::uint32_t le(const Bytes &d, std::size_t i) { return d[i] | d[i + 1] << 8 | d[i + 2] << 16 | static_cast<std::uint32_t>(d[i + 3]) << 24; }
+
+    Bytes at(std::uint64_t offset, std::uint32_t size) {
+        if (size > (64u << 20) || offset + size > size_) fail("A imagem do disco está incompleta ou corrompida.");
+        Bytes data(size);
+        in_.clear();
+        in_.seekg(static_cast<std::streamoff>(offset));
+        in_.read(reinterpret_cast<char *>(data.data()), size);
+        if (!in_) fail("Erro ao ler a imagem do disco.");
+        return data;
+    }
+
+    bool find(std::uint32_t &sector, std::uint32_t &size, const std::string &wanted) {
+        const Bytes dir = at(sector * 2048ull, size);
+        for (std::size_t p = 0; p < dir.size();) {
+            const std::size_t length = dir[p];
+            if (!length) { p = (p / 2048 + 1) * 2048; continue; }
+            if (length < 34 || p + length > dir.size() || 33u + dir[p + 32] > length) fail("A imagem do disco está corrompida.");
+            std::string name(reinterpret_cast<const char *>(&dir[p + 33]), dir[p + 32]);
+            name = name.substr(0, name.find(';'));
+            if (_stricmp(name.c_str(), wanted.c_str()) == 0) {
+                sector = le(dir, p + 2);
+                size = le(dir, p + 10);
+                return true;
+            }
+            p += length;
+        }
+        return false;
+    }
+
+    std::ifstream in_;
+    std::uint64_t size_ = 0;
+    std::uint32_t root_ = 0, root_size_ = 0;
+};
+
+// ---------------------------------------------------------------- processos
+DWORD run(std::string command, const fs::path &log) {
+    SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
+    HANDLE out = CreateFileA(log.string().c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS, 0, nullptr);
+    if (out == INVALID_HANDLE_VALUE) fail("Não consegui gravar em " + log.string());
+    // cada processo herda so o proprio arquivo de saida, nao os dos vizinhos
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<char> storage(size);
+    STARTUPINFOEXA start{};
+    start.StartupInfo.cb = sizeof start;
+    start.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+    InitializeProcThreadAttributeList(start.lpAttributeList, 1, 0, &size);
+    UpdateProcThreadAttribute(start.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &out, sizeof out, nullptr, nullptr);
+    start.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    start.StartupInfo.hStdOutput = start.StartupInfo.hStdError = out;
+    PROCESS_INFORMATION info{};
+    const BOOL ok = CreateProcessA(nullptr, command.data(), nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS | EXTENDED_STARTUPINFO_PRESENT,
+                                   nullptr, nullptr, &start.StartupInfo, &info);
+    const DWORD error = GetLastError();
+    DeleteProcThreadAttributeList(start.lpAttributeList);
+    CloseHandle(out);
+    if (!ok) fail("Não consegui iniciar: " + command.substr(0, 80) + "\n(erro " + std::to_string(error) + "). O antivírus pode ter bloqueado; confira se a pasta foi extraída inteira.");
+    AssignProcessToJobObject(g_job, info.hProcess);
+    if (g_cancel) TerminateProcess(info.hProcess, 1);
+    ResumeThread(info.hThread);
+    WaitForSingleObject(info.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(info.hProcess, &code);
+    CloseHandle(info.hThread);
+    CloseHandle(info.hProcess);
+    if (g_cancel) throw Cancelled{};
+    return code;
+}
+
+void run_step(const std::string &command, const std::string &what) {
+    const fs::path log = kWork / "etapa.log";
+    if (run(command, log) == 0) return;
+    std::error_code ec;
+    fs::copy_file(log, kLog, fs::copy_options::overwrite_existing, ec);
+    fail(what + " falhou. Os detalhes estão em montagem_log.txt.");
+}
+
+// ---------------------------------------------------------------- etapas
+// A receita diz onde cada trecho dos programas graficos (VU1) esta no executavel do disco.
+int rebuild_vu1(const Bytes &elf) {
+    std::ifstream recipe("motor/vu1_receita.txt");
+    if (!recipe) fail("Falta o arquivo motor\\vu1_receita.txt. Extraia o pacote inteiro de novo.");
+    std::string line;
+    int count = 0;
+    while (std::getline(recipe, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::stringstream words(line);
+        std::string name, token, hash;
+        words >> name;
+        Bytes image(16384);
+        while (words >> token) {
+            unsigned to = 0, from = 0, size = 0;
+            if (std::sscanf(token.c_str(), "%x:%x:%x", &to, &from, &size) != 3) { hash = token; break; }
+            if (to > image.size() || size > image.size() - to || from > elf.size() || size > elf.size() - from) fail("A receita dos programas gráficos está corrompida.");
+            std::copy_n(elf.begin() + from, size, image.begin() + to);
+        }
+        if (sha256(image) != hash) fail("Um programa gráfico do jogo não conferiu (" + name + ").");
+        write_file(kWork / "vu1" / name, image);
+        ++count;
+    }
+    if (!count) fail("A receita dos programas gráficos está vazia. Extraia o pacote inteiro de novo.");
+    return count;
+}
+
+unsigned worker_count(unsigned asked) {
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof memory;
+    GlobalMemoryStatusEx(&memory);
+    const unsigned by_memory = static_cast<unsigned>(memory.ullAvailPhys >> 30);  // ate 1 GB por compilacao
+    const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+    if (asked) return asked;
+    return std::clamp(std::min(cores, by_memory), 1u, 32u);
+}
+
+void compile_all(unsigned asked) {
+    std::vector<fs::path> sources;
+    for (const auto &entry : fs::directory_iterator(kWork / "gerado"))
+        if (entry.path().extension() == ".cpp") sources.push_back(entry.path());
+    std::sort(sources.begin(), sources.end(), [](const auto &a, const auto &b) { return fs::file_size(a) > fs::file_size(b); });
+    fs::create_directories(kWork / "obj");
+
+    // o que ja ficou pronto numa montagem interrompida nao e compilado de novo
+    std::vector<fs::path> todo;
+    for (const auto &source : sources)
+        if (!fs::exists(kWork / "obj" / (source.stem().string() + ".o"))) todo.push_back(source);
+    const std::size_t total = sources.size(), ready = total - todo.size();
+    const unsigned workers = worker_count(asked);
+    g_progress.total = total;
+    g_progress.done = ready;
+
+    std::atomic<std::size_t> next{0}, done{0};
+    std::atomic<bool> stop{false};
+    std::mutex lock;
+    std::string error;
+    const auto begin = std::chrono::steady_clock::now();
+    const auto work = [&] {
+        try {
+            while (!stop && !g_cancel) {
+                const std::size_t i = next++;
+                if (i >= todo.size()) break;
+                const std::string stem = todo[i].stem().string();
+                const fs::path object = kWork / "obj" / (stem + ".o"), partial = kWork / "obj" / (stem + ".parcial.o"), log = kWork / "obj" / (stem + ".log");
+                const std::string command = std::string(kCompiler) + " -Imotor/include -I" + (kWork / "gerado").generic_string() + " -c " + todo[i].generic_string() + " -o " + partial.generic_string();
+                if (run(command, log) != 0 && (stop || run(command, log) != 0)) {
+                    const std::lock_guard guard(lock);
+                    if (!stop.exchange(true)) {
+                        std::error_code ec;
+                        fs::copy_file(log, kLog, fs::copy_options::overwrite_existing, ec);
+                        error = "A compilação de " + stem + " falhou. Os detalhes estão em montagem_log.txt.\nSe faltou memória, feche outros programas e abra o Montador de novo: ele continua de onde parou.";
+                    }
+                    break;
+                }
+                fs::rename(partial, object);
+                std::error_code ec;
+                fs::remove(log, ec);
+                ++done;
+            }
+        } catch (const Cancelled &) {
+        } catch (const Failure &f) {
+            const std::lock_guard guard(lock);
+            if (!stop.exchange(true)) error = f.text;
+        } catch (const std::exception &e) {
+            const std::lock_guard guard(lock);
+            if (!stop.exchange(true)) error = show(e.what());
+        }
+    };
+    std::vector<std::thread> threads;
+    for (unsigned i = 0; i < workers; ++i) threads.emplace_back(work);
+    for (;;) {
+        const std::size_t now = done;
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+        g_progress.done = ready + now;
+        if (now >= 10) g_progress.minutes = static_cast<int>(seconds / now * (todo.size() - now) / 60) + 1;
+        if (stop || g_cancel || now >= todo.size()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    for (auto &t : threads) t.join();
+    if (g_cancel) throw Cancelled{};
+    if (stop) fail(error);
+}
+
+void link_game() {
+    const std::string fresh = (kWork / "un5.exe").generic_string();
+    std::ofstream list(kWork / "ligar.rsp");
+    list << "-lldmingw\n-NOLOGO\n-MACHINE:X64\n-SUBSYSTEM:WINDOWS\n-STACK:16777216\n-BASE:5368709120\n-ALTERNATENAME:__image_base__=__ImageBase\n-OUT:" << fresh << "\n";
+    for (const auto &entry : fs::directory_iterator("motor/obj")) list << entry.path().generic_string() << "\n";
+    for (const auto &entry : fs::directory_iterator(kWork / "obj"))
+        if (entry.path().extension() == ".o" && entry.path().stem().extension() != ".parcial") list << entry.path().generic_string() << "\n";
+    for (const char *folder : {"motor/lib", "motor/sistema"})
+        for (const auto &entry : fs::directory_iterator(folder)) list << entry.path().generic_string() << "\n";
+    list.close();
+    run_step("compilador\\zig.exe lld-link @" + (kWork / "ligar.rsp").generic_string(), "A junção final");
+    if (!MoveFileExA(fresh.c_str(), "un5.exe", MOVEFILE_REPLACE_EXISTING)) fail("Não consegui gravar o un5.exe. Se o jogo estiver aberto, feche e abra o Montador de novo.");
+}
+
+// Guarda onde estao a ISO e as texturas, sem mexer nas outras escolhas da pessoa.
+void write_config(const std::string &iso, const std::string &textures) {
+    std::vector<std::pair<std::string, std::string>> wanted{{"disco=", iso}};
+    if (!textures.empty()) wanted.insert(wanted.end(), {{"pacote_texturas=", textures}, {"texturas_hd=", "1"}});
+    std::vector<std::string> lines;
+    if (std::ifstream in("config.ini"); in)
+        for (std::string line; std::getline(in, line);) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            std::erase_if(wanted, [&](const auto &w) {
+                if (line.rfind(w.first, 0) != 0) return false;
+                line = w.first + w.second;
+                return true;
+            });
+            lines.push_back(line);
+        }
+    if (!wanted.empty()) lines.push_back("[jogo]");
+    for (const auto &w : wanted) lines.push_back(w.first + w.second);
+    std::ofstream out("config.ini");
+    for (const auto &line : lines) out << line << "\n";
+    out.close();
+    if (!out) fail("Não consegui gravar o config.ini.");
+}
+
+Bytes game_program(Iso &disc) {
+    Bytes elf = disc.file(kElf);
+    if (sha256(elf) != kElfHash) fail("O jogo desta ISO é diferente do original europeu (SLES-55605).\nImagens modificadas ou traduzidas não funcionam.");
+    return elf;
+}
+
+}  // namespace
+
+// Um pacote do PCSX2 tem arquivos com nome de hash, como 0123456789abcdef-00005a53.png
+bool is_texture_pack(const std::string &dir) {
+    std::error_code ec;
+    int found = 0;
+    for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end && found < 20; it.increment(ec)) {
+        const std::wstring name = it->path().filename().wstring();
+        const std::size_t dash = name.find(L'-');
+        if (dash != std::wstring::npos && dash >= 8 && dash <= 16 && name.find_first_not_of(L"0123456789abcdefABCDEF") == dash) ++found;
+    }
+    return found >= 20;
+}
+
+void check_iso(const std::string &path) {
+    Iso disc(path);
+    game_program(disc);
+}
+
+std::string read_config(const std::string &key) {
+    std::ifstream in("config.ini");
+    for (std::string line; std::getline(in, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind(key + "=", 0) == 0) return line.substr(key.size() + 1);
+    }
+    return {};
+}
+
+void cancel_build() {
+    g_cancel = true;
+    TerminateJobObject(g_job, 1);
+}
+
+void build(const std::string &iso, const std::string &textures, unsigned workers, bool keep) {
+    for (const char *need : {"compilador/zig.exe", "motor/eerecomp.exe", "motor/vurecomp.exe", "motor/lib/libps2runtime.a", "motor/sistema/crt2.obj", "motor/include/ps2/generated.hpp"})
+        if (!fs::exists(need)) fail(std::string("Falta o arquivo ") + need + ".\nExtraia o pacote inteiro (não abra de dentro do .zip) e tente de novo.");
+    if (fs::space(".").available < 1ull << 30) fail("É necessário pelo menos 1 GB livre neste disco.");
+    const fs::path stamp = kWork / "versao.txt";
+    std::string old;
+    std::getline(std::ifstream(stamp) >> std::ws, old);
+    if (fs::exists(kWork) && old != kVersion) fs::remove_all(kWork);
+    std::error_code denied;
+    fs::create_directories(kWork, denied);
+    if (denied) fail("O Windows não deixa gravar nesta pasta.\nMova a pasta do Amaterasu para outro lugar, como a Área de Trabalho, e tente de novo.");
+    std::ofstream(stamp) << kVersion << "\n";
+
+    g_progress.step = 1;
+    Iso disc(iso);
+    const Bytes elf = game_program(disc);
+    write_file(kElf, elf);
+    for (const Scene &scene : kScenes) {
+        const Bytes data = disc.file(scene.path);
+        if (crc32(data) != scene.crc) fail(std::string("O arquivo ") + scene.path + " do disco está diferente do original.");
+        char name[64];
+        std::snprintf(name, sizeof name, "%08X_%08X.bin", kWindow, scene.crc);
+        write_file(kWork / "cenas" / name, data);
+    }
+    rebuild_vu1(elf);
+
+    g_progress.step = 2;
+    if (!fs::exists(kWork / "traduzido.ok")) {
+        fs::create_directories(kWork / "gerado");
+        std::ofstream(kWork / "entradas.txt").close();
+        const std::string work = kWork.generic_string();
+        run_step("motor\\eerecomp.exe " + std::string(kElf) + " --entries " + work + "/entradas.txt --overlays " + work + "/cenas --out " + work + "/gerado", "A tradução");
+        run_step("motor\\vurecomp.exe " + work + "/vu1 " + work + "/gerado", "A tradução dos gráficos");
+        std::ofstream(kWork / "traduzido.ok").close();
+    }
+
+    g_progress.step = 3;
+    compile_all(workers);
+
+    g_progress.step = 4;
+    link_game();
+    fs::create_directories("save");
+    write_config(iso, textures);
+    std::error_code ec;
+    if (!keep) fs::remove_all(kWork, ec);
+    fs::remove(kLog, ec);
+}
+
+int main(int argc, char **argv) {
+    char self[4096];
+    GetModuleFileNameA(nullptr, self, sizeof self);
+    std::string iso, textures;
+    unsigned workers = 0;
+    bool keep = false, window = true;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--sem-janela") window = false;  // para testes e scripts: o resultado sai no texto e no codigo de saida
+        else if (a == "--manter") keep = true;
+        else if (a == "--tarefas" && i + 1 < argc) workers = static_cast<unsigned>(std::atoi(argv[++i]));
+        else if (a == "--texturas" && i + 1 < argc) textures = argv[++i];
+        else iso = a;  // ISO arrastada para cima do Montador
+    }
+    g_job = CreateJobObjectA(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(g_job, JobObjectExtendedLimitInformation, &limits, sizeof limits);
+    std::error_code ec;
+    if (!iso.empty()) iso = fs::absolute(iso, ec).lexically_normal().make_preferred().string();
+    fs::current_path(fs::path(self).parent_path(), ec);
+    if (window) return run_window(iso);
+    try {
+        build(iso, textures, workers, keep);
+        std::printf("Pronto\n");
+        return 0;
+    } catch (const Failure &f) {
+        std::printf("Nao deu certo: %s\n", f.text.c_str());
+    } catch (const std::exception &e) {
+        std::printf("Nao deu certo: %s\n", show(e.what()).c_str());
+    }
+    return 1;
+}

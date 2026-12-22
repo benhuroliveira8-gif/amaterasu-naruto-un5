@@ -34,6 +34,7 @@
 #include <iterator>
 #include <mutex>
 #include <stdexcept>
+#include <vector>
 
 namespace ps2 {
 
@@ -153,6 +154,11 @@ void time_frames() {
 void apply_patches(bool boot) {
     for (const Patch &p : g_options.patches) {
         if (boot ? p.place == 1 : p.place == 0) continue;
+        if (!boot && p.bytes == 4 && g_frames % 600 == 0) {  // [Projeto N] diagnostico: o que o jogo deixou ali antes do patch
+            const std::uint32_t before = ld32(p.address);
+            if (before != static_cast<std::uint32_t>(p.value))
+                std::fprintf(stderr, "[patch] quadro %llu: %08x tinha %08x -> %08x\n", static_cast<unsigned long long>(g_frames), p.address, before, static_cast<std::uint32_t>(p.value));
+        }
         switch (p.bytes) {
         case 1: st8(p.address, static_cast<std::uint8_t>(p.value)); break;
         case 2: st16(p.address, static_cast<std::uint16_t>(p.value)); break;
@@ -162,8 +168,62 @@ void apply_patches(bool boot) {
     }
 }
 
+// [Projeto N] Busca de contadores regressivos na RAM (PN_BUSCA_TEMPO=1).
+// A cada 300 quadros compara a RAM com a de 300 quadros antes e anota palavras de 32 ou 16 bits
+// que cairam ~300 (contagem em quadros) ou floats que cairam ~5 ou ~6 (contagem em segundos).
+// Mantem so os candidatos que continuam caindo; serve para medir o ritmo do relogio da luta.
+static void pn_busca_tempo() {
+    static const bool on = std::getenv("PN_BUSCA_TEMPO") != nullptr;
+    if (!on || g_frames % 300 != 0) return;
+    static std::vector<std::uint8_t> prev;
+    static std::vector<std::uint32_t> cand;  // endereco | (tipo << 30): 0 = u32, 1 = u16, 2 = float
+    static bool have_cand = false;
+    std::vector<std::uint8_t> cur(g_ram, g_ram + kRamSize);
+    if (!prev.empty()) {
+        auto u32 = [](const std::vector<std::uint8_t> &m, std::uint32_t a) { std::uint32_t v; std::memcpy(&v, &m[a], 4); return v; };
+        auto u16 = [](const std::vector<std::uint8_t> &m, std::uint32_t a) { std::uint16_t v; std::memcpy(&v, &m[a], 2); return static_cast<std::uint32_t>(v); };
+        auto f32 = [](const std::vector<std::uint8_t> &m, std::uint32_t a) { float v; std::memcpy(&v, &m[a], 4); return v; };
+        auto test = [&](std::uint32_t c) {
+            const std::uint32_t a = c & 0x3FFFFFFFu, t = c >> 30;
+            if (t == 2) {
+                const float p = f32(prev, a), q = f32(cur, a), d = p - q;
+                return q > 0.5f && q < 400.0f && ((d > 4.6f && d < 5.4f) || (d > 5.6f && d < 6.4f) || (d > 2.3f && d < 3.2f));
+            }
+            const std::uint32_t p = t == 0 ? u32(prev, a) : u16(prev, a), q = t == 0 ? u32(cur, a) : u16(cur, a);
+            return q > 0 && q < 40000 && p > q && p - q >= 296 && p - q <= 304;
+        };
+        std::vector<std::uint32_t> next;
+        if (!have_cand) {
+            for (std::uint32_t a = 0; a < kRamSize; a += 4) {
+                if (test(a)) next.push_back(a);
+                if (test(a | (2u << 30))) next.push_back(a | (2u << 30));
+            }
+            for (std::uint32_t a = 0; a < kRamSize; a += 2)
+                if (test(a | (1u << 30))) next.push_back(a | (1u << 30));
+            have_cand = !next.empty();
+        } else {
+            // continua candidato se caiu ~300 de novo ou se ficou parado (o relogio para nas cenas de golpe especial)
+            for (std::uint32_t c : cand) {
+                const std::uint32_t a = c & 0x3FFFFFFFu, t = c >> 30;
+                const bool same = t == 2 ? f32(prev, a) == f32(cur, a) : (t == 0 ? u32(prev, a) == u32(cur, a) : u16(prev, a) == u16(cur, a));
+                if (test(c) || same) next.push_back(c);
+            }
+            if (next.empty()) have_cand = false;  // perdeu todos: recomeca na proxima comparacao
+        }
+        cand = next;
+        std::fprintf(stderr, "[pn-tempo] quadro %llu: %zu candidatos\n", static_cast<unsigned long long>(g_frames), cand.size());
+        for (std::size_t i = 0; i < cand.size() && i < 24; ++i) {
+            const std::uint32_t a = cand[i] & 0x3FFFFFFFu, t = cand[i] >> 30;
+            if (t == 2) std::fprintf(stderr, "[pn-tempo]   %08X f32 %.3f\n", a, static_cast<double>(f32(cur, a)));
+            else std::fprintf(stderr, "[pn-tempo]   %08X %s %u\n", a, t == 0 ? "u32" : "u16", t == 0 ? u32(cur, a) : u16(cur, a));
+        }
+    }
+    prev.swap(cur);
+}
+
 void vblank() {
     ++g_frames;
+    pn_busca_tempo();
     time_frames();
     apply_presses();
     apply_patches(false);
@@ -659,14 +719,59 @@ bool parse_press(const std::string &spec, Press &press) {
 }
 
 bool load_patches(const std::string &path) {
+    // Formato do motor: "<lugar> <endereco hex> <bytes> <valor hex>" (lugar 0 = so no boot, 1 = a cada vblank).
+    // [Projeto N] Tambem le linhas de .pnach do PCSX2 (patch=<0|1|2>,EE,<endereco>,<byte|short|word|double|extended>,<valor>),
+    // ignora comentarios/cabecalhos, e "gsaspectratio=16:9" liga a imagem em 16:9.
     std::FILE *f = std::fopen(path.c_str(), "r");
     if (!f) return false;
-    unsigned place = 0, bytes = 0;
-    unsigned long address = 0;
-    unsigned long long value = 0;
-    while (std::fscanf(f, "%u %lx %u %llx", &place, &address, &bytes, &value) == 4)
-        g_options.patches.push_back({static_cast<std::uint8_t>(place), static_cast<std::uint8_t>(bytes), static_cast<std::uint32_t>(address), value});
+    char line[512];
+    std::size_t loaded = 0;
+    while (std::fgets(line, sizeof line, f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (std::strncmp(p, "gsaspectratio=16:9", 18) == 0) {
+            g_options.widescreen = true;
+            continue;
+        }
+        if (std::strncmp(p, "patch=", 6) == 0) {
+            unsigned when = 0;
+            char cpu[8] = {}, type[16] = {};
+            unsigned long address = 0;
+            unsigned long long value = 0;
+            if (std::sscanf(p + 6, "%u,%7[^,],%lx,%15[^,],%llx", &when, cpu, &address, type, &value) != 5 || std::strcmp(cpu, "EE") != 0) {
+                std::fprintf(stderr, "[patch] linha ignorada: %s", p);
+                continue;
+            }
+            std::uint8_t bytes = 0;
+            if (std::strcmp(type, "byte") == 0) bytes = 1;
+            else if (std::strcmp(type, "short") == 0) bytes = 2;
+            else if (std::strcmp(type, "word") == 0) bytes = 4;
+            else if (std::strcmp(type, "double") == 0) bytes = 8;
+            else if (std::strcmp(type, "extended") == 0) {
+                const unsigned code = static_cast<unsigned>(address >> 28);
+                bytes = code == 0 ? 1 : code == 1 ? 2 : code == 2 ? 4 : 0;
+                address &= 0x01FFFFFFu;
+            }
+            if (!bytes) {
+                std::fprintf(stderr, "[patch] tipo nao suportado: %s", p);
+                continue;
+            }
+            address &= 0x01FFFFFFu;
+            // PCSX2: 0 = uma vez ao carregar, 1 = continuamente (a cada vsync), 2 = os dois
+            if (when == 0 || when == 2) g_options.patches.push_back({0, bytes, static_cast<std::uint32_t>(address), value}), ++loaded;
+            if (when == 1 || when == 2) g_options.patches.push_back({1, bytes, static_cast<std::uint32_t>(address), value}), ++loaded;
+            continue;
+        }
+        unsigned place = 0, bytes = 0;
+        unsigned long address = 0;
+        unsigned long long value = 0;
+        if (std::sscanf(p, "%u %lx %u %llx", &place, &address, &bytes, &value) == 4) {
+            g_options.patches.push_back({static_cast<std::uint8_t>(place), static_cast<std::uint8_t>(bytes), static_cast<std::uint32_t>(address), value});
+            ++loaded;
+        }
+    }
     std::fclose(f);
+    std::fprintf(stderr, "[patch] %s: %zu escrita(s)%s\n", path.c_str(), loaded, g_options.widescreen ? ", imagem 16:9" : "");
     return true;
 }
 

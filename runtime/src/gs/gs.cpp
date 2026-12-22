@@ -1,3 +1,4 @@
+#include "pn_texhash.hpp"  // [Projeto N] texturas HD (pacotes do PCSX2)
 #include "gs.hpp"
 
 #include "gif.hpp"
@@ -6,6 +7,8 @@
 #include "../hw.hpp"
 #ifdef PS2_GPU
 #include "gpu/gpu.hpp"
+#include "gpu/pn_texdump.hpp"
+#include <filesystem>
 #endif
 
 #include "ps2/state.hpp"
@@ -52,9 +55,32 @@ bool trace_display() {
     static const bool enabled = std::getenv("PS2_TRACE_DISPLAY") != nullptr;
     return enabled;
 }
+
+// [Projeto N] Registro curto das mudancas de modo de video (sempre ligado, no maximo 400 linhas):
+// PMODE, SMODE2, DISPLAY e DISPFB (sem contar a troca normal de buffer, que so muda o FBP).
+bool pn_log_tela() {
+    static int left = 400;
+    return left > 0 && left--;
+}
 std::uint64_t g_writes[128];
 std::vector<std::uint32_t> g_gpu_frame;
 bool g_odd_field = false;
+std::uint32_t g_scanmsk_used = 0;  // [Projeto N] valores de SCANMSK usados desde a ultima apresentacao (bit 1<<valor)
+
+// [Projeto N] Campo que o jogo esta desenhando: 1 = so linhas impares (SCANMSK 2), 2 = so pares (SCANMSK 3), 0 = normal.
+// Usado na apresentacao para nao mostrar as linhas velhas (listras no ultimo jutsu do UN5).
+std::uint32_t take_field() {
+    static const bool off = std::getenv("PN_SEM_CAMPO") != nullptr;
+    const std::uint32_t used = g_scanmsk_used | (1u << (g_state.scanmsk & 3u));
+    g_scanmsk_used = 0;
+    const std::uint32_t field = off ? 0u : ((used & 4u) && !(used & 8u)) ? 1u : ((used & 8u) && !(used & 4u)) ? 2u : 0u;
+    static std::uint32_t last = 0;
+    if ((field != 0) != (last != 0))
+        std::fprintf(stderr, "[pn-campo] quadro %llu: %s\n", static_cast<unsigned long long>(ps2::frame_count()),
+                     field ? "jogo desenhando so metade das linhas (SCANMSK) - mostrando so as linhas novas" : "voltou ao desenho normal");
+    last = field;
+    return field;
+}
 
 struct Transfer {
     bool active = false;
@@ -204,6 +230,7 @@ void download_source(const State &s) {
     g_transfer_stale = false;
     if (!w || !h || x + w > 2048 || y + h > 2048 || end > kMemorySize) {
         gpu::download(g_memory);
+        if (pn_hd::mirror()) pn_hd::all_changed(), pn_hd::note_download(kMemorySize);  // [Projeto N]
         return;
     }
     const std::pair<std::uint32_t, std::uint32_t> range{first, end - first};
@@ -215,6 +242,7 @@ void download_source(const State &s) {
         return;
     }
     gpu::download(g_memory, first, end - first);
+    if (pn_hd::mirror()) pn_hd::pages_changed(first, end - 1), pn_hd::note_download(end - first);  // [Projeto N]
     g_seen_ranges.push_back(range);
     if (g_seen_ranges.size() > 8) g_seen_ranges.erase(g_seen_ranges.begin());
 }
@@ -225,6 +253,7 @@ void exact_download() {
     if (!g_transfer_stale) return;
     g_transfer_stale = false;
     if (!gpu::finish_download(g_transfer_serial)) gpu::download(g_memory, g_stale_first, g_stale_bytes);
+    if (pn_hd::mirror() && g_stale_bytes) pn_hd::pages_changed(g_stale_first, g_stale_first + g_stale_bytes - 1);  // [Projeto N]
 #endif
 }
 
@@ -247,14 +276,109 @@ void transfer_pixel(std::uint32_t value) {
 
 std::uint8_t g_carry[4];
 std::size_t g_carried = 0;
+// [Projeto N] caminho rapido do envio de imagem para a memoria do GS na CPU (CT32, T8, T4, CT16, CT16S):
+// mesmo resultado que transfer_pixel/write_pixel, sem chamada e sem switch por pixel.
+// O espelho na CPU para o pacote HD gastava ~40% de um nucleo escrevendo pixel a pixel.
+template <std::uint32_t PSM>
+void fast_feed(const std::uint8_t *data, std::size_t bytes) {
+    const std::uint64_t buf = g_state.bitbltbuf, pos = g_state.trxpos, reg = g_state.trxreg;
+    const std::uint32_t dbp = static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu;
+    const std::uint32_t dbw = static_cast<std::uint32_t>(buf >> 48) & 0x3Fu;
+    const std::uint32_t dsax = static_cast<std::uint32_t>(pos >> 32) & 0x7FFu;
+    const std::uint32_t dsay = static_cast<std::uint32_t>(pos >> 48) & 0x7FFu;
+    const std::uint32_t rrw = static_cast<std::uint32_t>(reg) & 0xFFFu;
+    const std::uint32_t rrh = static_cast<std::uint32_t>(reg >> 32) & 0xFFFu;
+    if (!g_transfer.active || !rrw) return;
+    constexpr std::uint32_t bits = PSM == PSMCT32 ? 32u : PSM == PSMT8 ? 8u : PSM == PSMT4 ? 4u : 16u;
+    constexpr std::uint32_t pw = (PSM == PSMT8 || PSM == PSMT4) ? 128u : 64u;
+    constexpr std::uint32_t ph = PSM == PSMT4 ? 128u : (PSM == PSMT8 || bits == 16u) ? 64u : 32u;
+    constexpr std::uint32_t mask = kMemorySize - 1;
+    const std::uint32_t per_row = std::max<std::uint32_t>(1, dbw * 64 / pw);
+    const std::size_t total = bytes * 8 / bits;
+    std::uint8_t *const mem = g_memory;
+    std::uint32_t tx = g_transfer.x, ty = g_transfer.y;
+    std::size_t i = 0;
+    while (i < total) {
+        const std::uint32_t y = (dsay + ty) & 0x7FFu;
+        const std::uint32_t row_base = dbp * 256 + (y / ph) * per_row * 8192;
+        const std::uint32_t *off;
+        if constexpr (PSM == PSMCT32) off = g_off32[y & 31];
+        else if constexpr (PSM == PSMT8) off = g_off8[y & 63];
+        else if constexpr (PSM == PSMT4) off = g_off4[y & 127];
+        else if constexpr (PSM == PSMCT16) off = g_off16[y & 63];
+        else off = g_off16s[y & 63];
+        const std::size_t n = std::min<std::size_t>(tx < rrw ? rrw - tx : 1u, total - i);
+        std::uint32_t x = (dsax + tx) & 0x7FFu;
+        std::size_t done = 0;
+        while (done < n) {
+            const std::uint32_t seg = static_cast<std::uint32_t>(std::min<std::size_t>(n - done, pw - (x % pw)));
+            const std::uint32_t base = row_base + (x / pw) * 8192;
+            const std::uint32_t x0 = x % pw;
+            const std::size_t j0 = i + done;
+            for (std::uint32_t k = 0; k < seg; ++k) {
+                const std::uint32_t o = off[x0 + k];
+                if constexpr (PSM == PSMCT32) std::memcpy(mem + ((base + o) & mask), data + (j0 + k) * 4, 4);
+                else if constexpr (PSM == PSMT8) mem[(base + o) & mask] = data[j0 + k];
+                else if constexpr (PSM == PSMT4) {
+                    const std::size_t j = j0 + k;
+                    const std::uint32_t v = (data[j / 2] >> ((j & 1u) * 4u)) & 15u;
+                    std::uint8_t &b = mem[(base + o / 2) & mask];
+                    b = (o & 1u) ? static_cast<std::uint8_t>((b & 0x0Fu) | (v << 4)) : static_cast<std::uint8_t>((b & 0xF0u) | v);
+                } else std::memcpy(mem + ((base + o) & mask), data + (j0 + k) * 2, 2);
+            }
+            done += seg;
+            x = (x + seg) & 0x7FFu;
+        }
+        i += n;
+        tx += static_cast<std::uint32_t>(n);
+        if (tx >= rrw) {
+            tx = 0;
+            if (++ty >= rrh) {
+                g_transfer.active = false;
+                break;
+            }
+        }
+    }
+    g_transfer.x = tx;
+    g_transfer.y = ty;
+}
+
+
+// [Projeto N] marca as paginas de 8 KB do destino de uma transferencia (envio ou copia local) como mudadas,
+// para o cache de hashes das texturas HD recalcular so o que mudou.
+void pn_mark_destination(const State &st) {
+    const std::uint32_t dbp = static_cast<std::uint32_t>(st.bitbltbuf >> 32) & 0x3FFFu, dbw = static_cast<std::uint32_t>(st.bitbltbuf >> 48) & 0x3Fu;
+    const std::uint32_t dpsm = static_cast<std::uint32_t>(st.bitbltbuf >> 56) & 0x3Fu;
+    const std::uint32_t x = static_cast<std::uint32_t>(st.trxpos >> 32) & 0x7FFu, y = static_cast<std::uint32_t>(st.trxpos >> 48) & 0x7FFu;
+    const std::uint32_t w = static_cast<std::uint32_t>(st.trxreg) & 0xFFFu, h = static_cast<std::uint32_t>(st.trxreg >> 32) & 0xFFFu;
+    if (!w || !h) return;
+    const bool half = bits_per_pixel(dpsm) == 16;
+    const std::uint32_t pw = dpsm == PSMT8 || dpsm == PSMT4 ? 128 : 64, ph = dpsm == PSMT4 ? 128 : dpsm == PSMT8 || half ? 64 : 32;
+    const std::uint32_t first = page_address(dbp, dbw, x, y, pw, ph), last = page_address(dbp, dbw, x + w - 1, y + h - 1, pw, ph) + 8191;
+    if (last - first >= kMemorySize) pn_hd::all_changed();
+    else pn_hd::pages_changed(first, last);
+}
 
 void feed_image(const std::uint8_t *data, std::size_t bytes) {
 #ifdef PS2_GPU
     if (gpu_on() && (g_state.trxdir & 3u) == 0) gpu::image_data(data, bytes);
 #endif
-    if (!cpu_raster()) return;
+    if (!cpu_raster() && !pn_hd::mirror()) return;  // [Projeto N] mantem a copia na CPU para o hash das texturas HD
     if (!g_transfer.active || (g_state.trxdir & 3u) != 0) return;
+    struct MirrorTimer {  // [Projeto N] mede o tempo do espelho (so no modo GPU com pacote HD)
+        bool on;
+        std::chrono::steady_clock::time_point t0;
+        ~MirrorTimer() { if (on) pn_hd::note_mirror_ns(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count())); }
+    } mirror_timer{!cpu_raster(), std::chrono::steady_clock::now()};
     const std::uint32_t psm = static_cast<std::uint32_t>(g_state.bitbltbuf >> 56) & 0x3Fu;
+    switch (psm) {  // [Projeto N] caminho rapido para os formatos comuns
+    case PSMCT32: fast_feed<PSMCT32>(data, bytes); return;
+    case PSMT8: fast_feed<PSMT8>(data, bytes); return;
+    case PSMT4: fast_feed<PSMT4>(data, bytes); return;
+    case PSMCT16: fast_feed<PSMCT16>(data, bytes); return;
+    case PSMCT16S: fast_feed<PSMCT16S>(data, bytes); return;
+    default: break;
+    }
     const std::uint32_t bits = bits_per_pixel(psm);
     if (bits == 24) {
         for (std::size_t i = 0; i < bytes && g_transfer.active; ++i) {
@@ -315,7 +439,8 @@ void load_clut(std::uint64_t tex0) {
 #ifdef PS2_GPU
     if (gpu_on()) gpu::load_clut(tex0, g_state.texclut);
 #endif
-    if (!cpu_raster()) return;
+    if (!cpu_raster() && !pn_hd::mirror()) return;  // [Projeto N] a paleta na CPU entra no hash das texturas HD
+    if (pn_hd::mirror()) pn_hd::clut_changed();
     const bool eight = psm == PSMT8 || psm == PSMT8H;
     const std::uint32_t entries = eight ? 256u : 16u;
     const std::uint32_t texclut = static_cast<std::uint32_t>(g_state.texclut);
@@ -386,6 +511,23 @@ std::uint32_t read_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, 
     default: return get<std::uint32_t>(page_address(bp, bw, x, y, 64, 32) + g_off32[y & 31][x & 63]);
     }
 }
+
+// [Projeto N] endereco em bytes do texel (x,y) na memoria do GS e acesso a copia da memoria na CPU
+// (usados pelo hash compativel com os pacotes de texturas HD do PCSX2, pn_texhash.cpp)
+std::uint32_t pn_byte_address(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y) {
+    switch (psm) {
+    case PSMZ32: case PSMZ24: return wrap(page_address(bp, bw, x, y, 64, 32) + g_offz32[y & 31][x & 63]);
+    case PSMCT16: return wrap(page_address(bp, bw, x, y, 64, 64) + g_off16[y & 63][x & 63]);
+    case PSMCT16S: return wrap(page_address(bp, bw, x, y, 64, 64) + g_off16s[y & 63][x & 63]);
+    case PSMZ16: return wrap(page_address(bp, bw, x, y, 64, 64) + g_offz16[y & 63][x & 63]);
+    case PSMZ16S: return wrap(page_address(bp, bw, x, y, 64, 64) + g_offz16s[y & 63][x & 63]);
+    case PSMT8: return wrap(page_address(bp, bw, x, y, 128, 64) + g_off8[y & 63][x & 127]);
+    case PSMT4: return wrap(page_address(bp, bw, x, y, 128, 128) + g_off4[y & 127][x & 127] / 2);
+    default: return wrap(page_address(bp, bw, x, y, 64, 32) + g_off32[y & 31][x & 63]);
+    }
+}
+const std::uint8_t *pn_memory() { return g_memory; }
+const std::uint32_t *pn_clut() { return g_state.clut; }
 
 void write_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t value) {
     switch (psm) {
@@ -781,7 +923,17 @@ void write(std::uint32_t reg, std::uint64_t value) {
     case 0x1A: s.prmodecont = value; break;
     case 0x1B: s.prmode = value; break;
     case 0x1C: s.texclut = value; break;
-    case 0x22: s.scanmsk = value; break;
+    case 0x22:
+        // [Projeto N] so os bits 0-1 existem. Um pacote estragado gravava lixo aqui (ex.: 0x9C990000DC7F) e, como o jogo
+        // nunca reescreve este registrador, metade das linhas da tela deixava de ser desenhada ate fechar (as listras).
+        if (value > 3u) {
+            static int left = 20;
+            if (left > 0 && left--) std::fprintf(stderr, "[pn-lixo] quadro %llu: SCANMSK invalido %llx ignorado\n", static_cast<unsigned long long>(ps2::frame_count()), static_cast<unsigned long long>(value));
+            break;
+        }
+        s.scanmsk = value;
+        g_scanmsk_used |= 1u << (value & 3u);
+        break;
     case 0x34: case 0x35: s.ctx[reg - 0x34].miptbp1 = value; break;
     case 0x36: case 0x37: s.ctx[reg - 0x36].miptbp2 = value; break;
     case 0x3B: s.texa = value; break;
@@ -811,6 +963,7 @@ void write(std::uint32_t reg, std::uint64_t value) {
         }
         capture::transfer(s, value);
         s.trxdir = value;
+        if (pn_hd::mirror() && ((value & 3u) == 0 || (value & 3u) == 2)) pn_mark_destination(s);  // [Projeto N]
         g_transfer = Transfer{};
         g_carried = 0;
 #ifdef PS2_GPU
@@ -821,7 +974,7 @@ void write(std::uint32_t reg, std::uint64_t value) {
         }
 #endif
         if ((value & 3u) == 0) g_transfer.active = true;
-        else if ((value & 3u) == 2) { if (cpu_raster()) local_copy(); }
+        else if ((value & 3u) == 2) { if (cpu_raster() || pn_hd::mirror()) local_copy(); }  // [Projeto N] copia tambem na CPU com o pacote HD
         else if ((value & 3u) == 1) g_transfer.active = true;
         break;
     case 0x54:
@@ -993,12 +1146,12 @@ std::uint64_t read_privileged(std::uint32_t address) {
 void write_privileged(std::uint32_t address, std::uint64_t value) {
     switch (address & 0x1FF0u) {
     case 0x0000:
-        if (trace_display() && value != g_pmode) std::fprintf(stderr, "[gs] pmode 0x%llX\n", static_cast<unsigned long long>(value));
+        if ((trace_display() || ((value ^ g_pmode) && pn_log_tela())) && value != g_pmode) std::fprintf(stderr, "[gs] pmode 0x%llX (quadro %llu)\n", static_cast<unsigned long long>(value), static_cast<unsigned long long>(ps2::frame_count()));
         g_pmode = value;
         break;
     case 0x0010: g_smode1 = value; break;
     case 0x0020:
-        if (trace_display() && value != g_smode2) std::fprintf(stderr, "[gs] smode2 0x%llX\n", static_cast<unsigned long long>(value));
+        if ((trace_display() || ((value ^ g_smode2) && pn_log_tela())) && value != g_smode2) std::fprintf(stderr, "[gs] smode2 0x%llX (quadro %llu)\n", static_cast<unsigned long long>(value), static_cast<unsigned long long>(ps2::frame_count()));
         g_smode2 = value;
         break;
     case 0x0030: g_srfsh = value; break;
@@ -1006,19 +1159,19 @@ void write_privileged(std::uint32_t address, std::uint64_t value) {
     case 0x0050: g_synch2 = value; break;
     case 0x0060: g_syncv = value; break;
     case 0x0070:
-        if (trace_display() && value != g_dispfb[0]) std::fprintf(stderr, "[gs] dispfb1 0x%llX\n", static_cast<unsigned long long>(value));
+        if ((trace_display() || (((value ^ g_dispfb[0]) & ~0x1FFull) && pn_log_tela())) && value != g_dispfb[0]) std::fprintf(stderr, "[gs] dispfb1 0x%llX (quadro %llu)\n", static_cast<unsigned long long>(value), static_cast<unsigned long long>(ps2::frame_count()));
         g_dispfb[0] = value;
         break;
     case 0x0080:
-        if (trace_display() && value != g_display[0]) std::fprintf(stderr, "[gs] display1 0x%llX\n", static_cast<unsigned long long>(value));
+        if ((trace_display() || ((value ^ g_display[0]) && pn_log_tela())) && value != g_display[0]) std::fprintf(stderr, "[gs] display1 0x%llX (quadro %llu)\n", static_cast<unsigned long long>(value), static_cast<unsigned long long>(ps2::frame_count()));
         g_display[0] = value;
         break;
     case 0x0090:
-        if (trace_display() && value != g_dispfb[1]) std::fprintf(stderr, "[gs] dispfb2 0x%llX\n", static_cast<unsigned long long>(value));
+        if ((trace_display() || (((value ^ g_dispfb[1]) & ~0x1FFull) && pn_log_tela())) && value != g_dispfb[1]) std::fprintf(stderr, "[gs] dispfb2 0x%llX (quadro %llu)\n", static_cast<unsigned long long>(value), static_cast<unsigned long long>(ps2::frame_count()));
         g_dispfb[1] = value;
         break;
     case 0x00A0:
-        if (trace_display() && value != g_display[1]) std::fprintf(stderr, "[gs] display2 0x%llX\n", static_cast<unsigned long long>(value));
+        if ((trace_display() || ((value ^ g_display[1]) && pn_log_tela())) && value != g_display[1]) std::fprintf(stderr, "[gs] display2 0x%llX (quadro %llu)\n", static_cast<unsigned long long>(value), static_cast<unsigned long long>(ps2::frame_count()));
         g_display[1] = value;
         break;
     case 0x00B0: g_extbuf = value; break;
@@ -1091,8 +1244,10 @@ double gpu_busy_ms() {
 
 std::uint32_t shown_lines(std::uint32_t dh, std::uint32_t dy, std::uint64_t smode2) {
     const std::uint32_t scale = (smode2 & 1u) ? 2u : 1u;
-    const std::uint32_t lines = (ps2::g_options.pal ? 288u : 240u) * scale;
-    const std::uint32_t top = (ps2::g_options.pal ? 36u : 25u) * scale, span = (ps2::g_options.pal ? 256u : 224u) * scale;
+    // [Projeto N] usa o modo de video do jogo (PAL do disco europeu) e nao o ritmo (--ntsc), senao a parte de baixo da imagem some a 60 Hz
+    const bool pal = ps2::g_options.display_pal;
+    const std::uint32_t lines = (pal ? 288u : 240u) * scale;
+    const std::uint32_t top = (pal ? 36u : 25u) * scale, span = (pal ? 256u : 224u) * scale;
     const std::uint32_t below = dy > top ? std::min(dy - top, span) : 0u;
     return std::min({dh, lines, below ? span - below : lines});
 }
@@ -1101,7 +1256,40 @@ DisplayRegs display_regs() { return DisplayRegs{g_pmode, g_smode2, {g_dispfb[0],
 
 bool present() { return present(display_regs()); }
 
+std::atomic<bool> g_pn_mark{false}, g_pn_capture{false};
+void pn_mark() {  // [Projeto N] F9 / botao do menu: registradores no log + captura da imagem
+    g_pn_mark.store(true);
+    g_pn_capture.store(true);
+}
+
+DisplayRegs g_last_regs{};
+bool g_have_last_regs = false;
+
+// [Projeto N] mostra de novo o ultimo quadro (o jogo fica parado com o menu aberto e o menu precisa ser redesenhado)
+bool present_again() {
+    if (!g_have_last_regs) return false;
+    return present(g_last_regs);
+}
+
+// [Projeto N] quadro preto para a tela inicial, antes de o jogo comecar (VRAM vazia, no modo de video do jogo)
+bool present_empty() {
+    DisplayRegs r{};
+    r.pmode = 0x7F67;
+    r.smode2 = 1;
+    r.dispfb[0] = r.dispfb[1] = 0x1070;
+    r.display[0] = 0x1FF9FF02049290ull;
+    r.display[1] = 0x1FF9FF02048290ull;
+    return present(r);
+}
+
 bool present(const DisplayRegs &r) {
+    g_last_regs = r;
+    g_have_last_regs = true;
+    if (g_pn_mark.exchange(false))
+        std::fprintf(stderr, "[pn-marca] quadro %llu: pmode %llx smode2 %llx dispfb1 %llx display1 %llx dispfb2 %llx display2 %llx scanmsk usados %x (atual %llx) escala %u\n",
+                     static_cast<unsigned long long>(ps2::frame_count()), static_cast<unsigned long long>(r.pmode), static_cast<unsigned long long>(r.smode2),
+                     static_cast<unsigned long long>(r.dispfb[0]), static_cast<unsigned long long>(r.display[0]), static_cast<unsigned long long>(r.dispfb[1]),
+                     static_cast<unsigned long long>(r.display[1]), g_scanmsk_used, static_cast<unsigned long long>(g_state.scanmsk), 0u);
 #ifdef PS2_GPU
     if (!gpu::has_surface()) return false;
     const int circuit = (r.pmode & 2u) ? 1 : (r.pmode & 1u) ? 0 : -1;
@@ -1110,8 +1298,23 @@ bool present(const DisplayRegs &r) {
     const std::uint32_t magh = (static_cast<std::uint32_t>(disp >> 23) & 0xFu) + 1, magv = (static_cast<std::uint32_t>(disp >> 27) & 3u) + 1;
     const std::uint32_t width = ((static_cast<std::uint32_t>(disp >> 32) & 0xFFFu) + 1) / magh, height = shown_lines((static_cast<std::uint32_t>(disp >> 44) & 0x7FFu) + 1, static_cast<std::uint32_t>(disp >> 12) & 0x7FFu, r.smode2) / magv;
     if (!width || !height || width > 2048 || height > 2048) return true;
-    const gpu::DisplaySource src{(static_cast<std::uint32_t>(fb) & 0x1FFu) * 32, static_cast<std::uint32_t>(fb >> 9) & 0x3Fu, static_cast<std::uint32_t>(fb >> 15) & 0x1Fu,
-                                 static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, static_cast<std::uint32_t>(fb >> 43) & 0x7FFu, width, height, (r.smode2 & 3u) == 3u};
+    gpu::DisplaySource src{(static_cast<std::uint32_t>(fb) & 0x1FFu) * 32, static_cast<std::uint32_t>(fb >> 9) & 0x3Fu, static_cast<std::uint32_t>(fb >> 15) & 0x1Fu,
+                           static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, static_cast<std::uint32_t>(fb >> 43) & 0x7FFu, width, height, (r.smode2 & 3u) == 3u};
+    src.field = take_field();
+    if (g_pn_capture.exchange(false)) {  // [Projeto N] F9: grava a imagem do jogo (sem o menu) em capturas\ ao lado do log
+        std::vector<std::uint32_t> rgba;
+        std::uint32_t cw = 0, ch = 0;
+        if (gpu::display(src, rgba, cw, ch) && cw && ch) {
+            for (std::uint32_t &px : rgba) px |= 0xFF000000u;
+            std::error_code ec;
+            std::filesystem::create_directories("capturas", ec);
+            char name[96];
+            std::snprintf(name, sizeof name, "capturas/captura_q%llu.png", static_cast<unsigned long long>(ps2::frame_count()));
+            const bool ok = pn_tex::save_png(name, cw, ch, rgba);
+            std::fprintf(stderr, "[pn-marca] captura %s %ux%u: %s\n", name, cw, ch, ok ? "gravada" : "FALHOU");
+            std::fflush(stderr);
+        }
+    }
     return gpu::present(src);
 #else
     return false;

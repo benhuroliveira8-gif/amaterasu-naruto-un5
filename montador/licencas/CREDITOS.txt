@@ -1,0 +1,9 @@
+Projeto Amaterasu Naruto UN5: creditos
+Motor: PS2 Web Recomp, de Samir Nuri (MIT)
+Tela 16:9: valor descoberto por ElHecht (colecao de patches do PCSX2)
+Texturas HD: pacote de yamijpg (baixado a parte)
+  https://gbatemp.net/threads/naruto-shippuden-ultimate-ninja-5-sles-55605-hd-texture-pack.683847/
+Menu: Dear ImGui, de Omar Cornut e colaboradores (MIT)
+xxHash, de Yann Collet (BSD-2). stb_image, de Sean Barrett (dominio publico/MIT)
+SDL2 (zlib). wgpu-native (MIT/Apache 2.0)
+Compilador portatil: Zig (MIT), com clang/LLVM e libc++ (Apache 2.0 com excecao LLVM) e mingw-w64

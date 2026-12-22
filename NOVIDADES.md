@@ -1,0 +1,9 @@
+# Novidades
+
+## 1.0.0-beta
+Primeira versão pública, em teste.
+- Montador para Windows com janela: gera o jogo a partir da sua ISO, sem instalar nada
+- Resolução interna de 1x a 5x, tela 16:9 e ritmo de 60 ou 50 Hz
+- Texturas HD no formato do PCSX2, escolhidas no Montador ou no menu F1
+- Menu de configurações: gráficos, tela, áudio e controles
+- Sombras dos personagens e contornos corretos em alta resolução

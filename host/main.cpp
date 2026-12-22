@@ -1,7 +1,20 @@
+#define SDL_MAIN_HANDLED  // [Projeto N] main proprio (sem o SDL_main/WinMain do SDL)
 #include "ps2/system.hpp"
+#include "versao.hpp"
 
 #ifdef PS2_WINDOW
+#include "pn_menu.hpp"
 #include "window.hpp"
+#include <SDL.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <commdlg.h>
+#endif
 #endif
 #ifdef PS2_PROFILE
 #include "profile.hpp"
@@ -61,10 +74,92 @@ std::filesystem::path learn_in_game_folder() {
 
 }
 
+#if defined(PS2_WINDOW) && defined(_WIN32)
+// [Projeto N] "Reiniciar o jogo agora": abre o proprio exe de novo, sem argumentos (usa o config.ini)
+static void restart_self() {
+    // variaveis que esta sessao definiu nao podem passar para a proxima
+    for (const char *name : {"PS2_SCALE", "PN_TEX_HD"}) _putenv_s(name, "");
+    _putenv_s("AMATERASU_JOGAR", "1");  // ja passou pela tela inicial
+    std::fflush(stderr);
+    std::fclose(stderr);  // solta o log_jogo.txt
+    wchar_t path[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) return;
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(path, nullptr, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+#else
+static void restart_self() {
+    for (const char *name : {"PS2_SCALE", "PN_TEX_HD"}) unsetenv(name);
+    setenv("AMATERASU_JOGAR", "1", 1);
+    char *const none[] = {const_cast<char *>("un5"), nullptr};
+    execv("/proc/self/exe", none);
+}
+#endif
+
+#ifdef PS2_WINDOW
+// [Projeto N] a ISO sumiu ou mudou de lugar: pede o caminho novo e guarda no config.ini
+bool find_disc() {
+    std::error_code ec;
+    std::string &disc = pn_menu::cfg().disc;
+    if (std::filesystem::exists(disc, ec)) return true;
+#ifdef _WIN32
+    if (MessageBoxW(nullptr, L"N\u00e3o encontrei a ISO do seu disco. Ela mudou de lugar?\n\nClique em OK para mostrar onde ela est\u00e1.",
+                    L"Projeto Amaterasu Naruto UN5", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
+        return false;
+    char path[4096] = "";
+    OPENFILENAMEA dialog{};
+    dialog.lStructSize = sizeof dialog;
+    dialog.lpstrFilter = "Imagem do disco (*.iso)\0*.iso\0";
+    dialog.lpstrFile = path;
+    dialog.nMaxFile = sizeof path;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameA(&dialog)) return false;
+    disc = path;
+    pn_menu::save();
+    return true;
+#else
+    std::fprintf(stderr, "disc image not found: %s\n", disc.c_str());
+    return false;
+#endif
+}
+#endif
+
 int main(int argc, char **argv) {
-    if (argc < 2) return usage();
-    std::vector<std::string> args{argv[1]};
+#ifdef PS2_WINDOW
+    // [Projeto N] roda a partir da pasta do exe (o atalho pode abrir o jogo direto, sem .bat)
+    if (char *base = SDL_GetBasePath()) {
+        std::error_code ec;
+        std::filesystem::current_path(std::u8string(reinterpret_cast<const char8_t *>(base)), ec);  // o SDL devolve UTF-8
+        SDL_free(base);
+    }
+    const bool direct = argc < 2;  // aberto sem argumentos (atalho): usa o config.ini e grava o log em log_jogo.txt
+    if (direct) std::freopen("log_jogo.txt", "w", stderr);
+    pn_menu::load();
+#else
+    const bool direct = false;
+#endif
+    // [Projeto N] Windows: stderr sem buffer (o log aparece na hora, mesmo se o processo travar)
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    std::fprintf(stderr, "[pn] Projeto Amaterasu " AMATERASU_VERSAO "\n");
+    if (argc < 2 && !direct) return usage();
+    const std::string elf = direct ? std::string("SLES_556.05") : std::string(argv[1]);
+    std::vector<std::string> args{elf};
     [[maybe_unused]] bool window = false, fullscreen = false;
+#ifdef PS2_WINDOW
+    if (direct) {
+        if (!find_disc()) return 1;
+        ps2::g_options.disc_path = pn_menu::cfg().disc;
+        ps2::g_options.memcard_path = pn_menu::cfg().memcard;
+        window = true;
+        pn_menu::want_launcher = std::getenv("AMATERASU_JOGAR") == nullptr;
+    }
+    pn_menu::on_restart = restart_self;
+#endif
     std::string load_path;
     std::uint64_t run_frames = 0;
     for (int i = 2; i < argc; ++i) {
@@ -116,14 +211,15 @@ int main(int argc, char **argv) {
     }
 
 #ifdef PS2_WINDOW
+    if (window) pn_menu::apply_startup(ps2::g_options.rate_forced, !ps2::g_options.patches.empty());  // [Projeto N] config.ini
     if (window && !open_window(fullscreen)) return 1;
 #endif
     register_generated_code();
     register_generated_vu();
     const auto emulate = [&]() -> int {
         std::uint32_t entry = 0;
-        if (!ps2::load_elf(argv[1], entry)) {
-            std::fprintf(stderr, "cannot load %s\n", argv[1]);
+        if (!ps2::load_elf(elf.c_str(), entry)) {
+            std::fprintf(stderr, "cannot load %s\n", elf.c_str());
             return 1;
         }
         ps2::boot(entry, args);
@@ -152,7 +248,7 @@ int main(int argc, char **argv) {
     if (window) {
         const std::filesystem::path game = learn_in_game_folder();
         const std::size_t programs = program_count(ps2::g_options.vu_record_dir);
-        return run_window([&] {
+        const int code = run_window([&] {
             const int result = emulate();
             const std::size_t new_programs = program_count(ps2::g_options.vu_record_dir) - programs;
             if (g_new_entries || new_programs)
@@ -160,6 +256,7 @@ int main(int argc, char **argv) {
                              g_new_entries, new_programs, game.string().c_str());
             return result;
         });
+        return code;
     }
 #endif
     return emulate();

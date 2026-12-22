@@ -1902,10 +1902,21 @@ bool Translator::run(std::vector<std::uint8_t> &out) {
         for (auto it = pcs_.rbegin(); it != pcs_.rend(); ++it) {
             const std::uint32_t pc = *it;
             const bool out = out_live(pc);
+            // [Amaterasu] The flags of this instruction are visible four cycles later, so an older write still matters to a
+            // reader up to three instructions away along any path, back edges included: UN5's shadow program ends
+            // its loop with ADDs whose sign an FMAND reads at the top of the next pass.
             bool reader_near = false;
-            for (std::uint32_t k = 1; k <= 3; ++k) {
-                const std::uint32_t q = (pc + 8u * k) & kMask;
-                if (in_.count(q) && (lowers_[q].reads_flags || lowers_[q].branch || lowers_[q].jump)) reader_near = true;
+            std::vector<std::uint32_t> front{pc};
+            for (int k = 1; k <= 3 && !reader_near; ++k) {
+                std::vector<std::uint32_t> next;
+                for (const std::uint32_t at : front)
+                    for (const std::int64_t to : successors(at)) {
+                        if (to < 0 || !in_.count(static_cast<std::uint32_t>(to))) continue;
+                        const auto q = static_cast<std::uint32_t>(to);
+                        if (lowers_[q].reads_flags || lowers_[q].branch || lowers_[q].jump) reader_near = true;
+                        next.push_back(q);
+                    }
+                front = std::move(next);
             }
             const bool kills = sets_flags(word(pc + 4)) && !reader_near;
             const bool v = lowers_[pc].reads_flags || (!kills && out);

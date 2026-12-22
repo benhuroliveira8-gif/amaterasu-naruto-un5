@@ -1,0 +1,54 @@
+PROJETO AMATERASU NARUTO UN5
+Porte de fã, não oficial, de Naruto Shippuden: Ultimate Ninja 5 para PC.
+
+Este pacote NÃO contém o jogo. Ele monta o jogo no seu computador, a partir do
+seu próprio disco europeu (SLES-55605).
+
+O QUE VOCÊ PRECISA
+  - Windows 10 ou 11 de 64 bits
+  - Placa de vídeo com Vulkan ou DirectX 12
+  - 1 GB livre, além da ISO
+  - A imagem .iso do seu disco europeu original, sem modificações
+
+COMO MONTAR (uma vez só)
+  1. Extraia o pacote inteiro para uma pasta. Não abra de dentro do .zip.
+     Evite "Arquivos de Programas", porque o Windows não deixa gravar lá.
+  2. Abra o Montador.exe e escolha a sua ISO.
+  3. Espere. A compilação é demorada, mas o computador pode ser usado.
+     Se fechar no meio, abra de novo: ele continua de onde parou.
+  4. Quando aparecer "Pronto!", abra o un5.exe.
+
+O jogo lê os dados da ISO, então não apague o arquivo. Se ele mudar de lugar,
+o jogo pergunta onde está.
+
+COMO ATUALIZAR PARA UMA VERSÃO NOVA
+  1. Feche o jogo e extraia o pacote novo por cima da pasta antiga.
+  2. Abra o Montador.exe e clique em "Montar o jogo".
+  O save e as configurações não são apagados. Se quiser garantir, copie antes
+  a pasta "save" para outro lugar.
+
+CONTROLES
+  F1 abre o menu de configurações: gráficos, tela, áudio e botões.
+  F11 alterna a tela cheia. F4 liga e desliga as texturas HD.
+  Teclado: setas movem, Z = Cruz, X = Bola, A = Quadrado, S = Triângulo,
+  Q/W = L1/R1, 1/2 = L2/R2, Enter = Start, Backspace = Select.
+  Controles de PlayStation e Xbox funcionam. Tudo pode ser trocado no menu.
+
+TEXTURAS HD (opcional): pacote do yamijpg
+  Todo o crédito das texturas HD é do yamijpg. Elas são baixadas da página dele:
+  https://gbatemp.net/threads/naruto-shippuden-ultimate-ninja-5-sles-55605-hd-texture-pack.683847/
+  1. Baixe e extraia o pacote.
+  2. O Montador pergunta se você tem texturas HD: clique em Sim e mostre a pasta.
+  Se já montou o jogo, use o menu F1, Gráficos, Texturas HD, "Escolher pasta...".
+
+SE ALGO DER ERRADO
+  - O Windows pode avisar que o programa é desconhecido, porque ele não tem
+    assinatura digital paga. O código-fonte está aberto na página do projeto.
+  - Se a montagem falhar, a causa fica em montagem_log.txt.
+  - Se o jogo não abrir, veja o final do log_jogo.txt.
+  - Defeito na imagem: aperte F9 na hora. A foto fica na pasta "capturas".
+  - Ao pedir ajuda, mande a foto e o log_jogo.txt. NÃO envie o estado.bin nem o
+    un5.exe: os dois contêm partes do jogo.
+
+Projeto sem fins lucrativos, sem ligação com os donos do jogo ou da marca.
+Os créditos e as licenças estão na pasta "creditos".

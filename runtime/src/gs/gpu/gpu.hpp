@@ -12,10 +12,11 @@ enum class Mode { off, mirror, primary };
 struct DisplaySource {
     std::uint32_t fbp, fbw, psm, dbx, dby, width, height;
     bool halved;
+    std::uint32_t field = 0;  // [Projeto N] 0 = todas as linhas; 1/2 = so as linhas impares/pares (jogo desenhando um campo com SCANMSK)
 };
 
 struct SurfaceTarget {
-    enum Kind { X11, Wayland, Canvas, Metal } kind;
+    enum Kind { X11, Wayland, Canvas, Metal, Windows } kind;
     void *display;
     std::uint64_t window;
     void *surface;

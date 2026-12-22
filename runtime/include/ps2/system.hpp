@@ -41,6 +41,7 @@ struct Options {
     bool trace_io = false;
     bool trace_threads = false;
     bool pal = true;
+    bool display_pal = true;  // [Projeto N] padrao de video que o jogo pediu (corte da imagem), separado do ritmo (pal)
     bool widescreen = false;
     bool rate_forced = false;
     std::uint64_t max_frames = 0;
@@ -104,7 +105,7 @@ std::uint64_t frame_count();
 bool display_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
 
 struct WindowTarget {
-    enum Kind { X11, Wayland, Canvas, Metal } kind = X11;
+    enum Kind { X11, Wayland, Canvas, Metal, Windows } kind = X11;
     void *display = nullptr;
     std::uint64_t window = 0;
     void *surface = nullptr;

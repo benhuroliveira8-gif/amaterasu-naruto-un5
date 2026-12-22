@@ -84,6 +84,10 @@ std::uint32_t g_sreg[32] = {};
 std::map<std::uint32_t, int> g_iop_clients;
 std::uint32_t g_iop_rpc_id = 1;
 std::uint32_t g_loop_stub = 0, g_finish_stub = 0;
+// [Projeto N] sceSifGetNextRequest/sceSifExecRequest (servidores com laco proprio, ex.: sndbase do UN5)
+std::map<std::uint32_t, Request> g_exec_requests;
+std::map<int, std::uint32_t> g_exec_return;
+std::uint32_t g_exec_finish_stub = 0;
 std::uint32_t g_iop_dma_id = 1, g_ee_dma_id = 1;
 std::uint64_t g_ee_dma_done = 0;
 
@@ -125,6 +129,15 @@ void deliver_request(std::uint32_t queue) {
     if (th && th->status == iop::kernel::kWait && th->wait == iop::kernel::kWaitRpc) {
         iop::kernel::wake(*th, 0);
         iop::kernel::reschedule();
+    } else if (th && !th->rpc_queue) {
+        // [Projeto N] servidor com laco proprio (SleepThread + sceSifGetNextRequest): o SIF do
+        // aparelho faz iWakeupThread na thread da fila quando chega um pedido.
+        if (th->status == iop::kernel::kWait && th->wait == iop::kernel::kWaitSleep) {
+            iop::kernel::wake(*th, 0);
+            iop::kernel::reschedule();
+        } else {
+            ++th->wakeups;
+        }
     }
 }
 
@@ -367,6 +380,26 @@ void install_iop_side() {
     });
     g_loop_stub = iop::kernel::hle_stub(rpc_loop);
     g_finish_stub = iop::kernel::hle_stub(rpc_finish);
+    g_exec_finish_stub = iop::kernel::hle_stub([](iop::Cpu &c) {
+        iop::kernel::Thread *t = iop::kernel::current();
+        if (!t) return;
+        auto it = g_held_calls.find(t->rpc_server);
+        if (it != g_held_calls.end()) {
+            const Call call = it->second;
+            g_held_calls.erase(it);
+            const std::uint32_t result = c.r[2];
+            if (call.recv && result && call.recv_size) {
+                std::memcpy(g_ram + (call.recv & (kRamSize - 1)), iop::ram_ptr(result), (call.recv_size + 3u) & ~3u);
+                watch_span(call.recv, (call.recv_size + 3u) & ~3u, "sif:exec_request");
+            }
+            reply_call(call);
+        }
+        const auto r = g_exec_return.find(t->id);
+        const std::uint32_t back = r != g_exec_return.end() ? r->second : c.r[31];
+        if (r != g_exec_return.end()) g_exec_return.erase(r);
+        c.pc = back;
+        c.npc = c.pc + 4;
+    });
 
     iop::kernel::register_hle_library("sifman", 0x0101);
     def("sifman", 4, "sceSifDma2Init", [](iop::Cpu &c) { c.r[2] = 0; });
@@ -475,6 +508,40 @@ void install_iop_side() {
     def("sifcmd", 19, "sceSifSetRpcQueue", [](iop::Cpu &c) {
         g_queue_threads[arg(c, 0)] = static_cast<int>(arg(c, 1));
         c.r[2] = 0;
+    });
+    def("sifcmd", 20, "sceSifGetNextRequest", [](iop::Cpu &c) {
+        auto &queue = g_requests[arg(c, 0)];
+        c.r[2] = 0;
+        while (!queue.empty()) {
+            Request request = queue.front();
+            queue.pop_front();
+            const std::uint32_t server = request.call.server_data ^ kServerXor;
+            const auto it = g_servers.find(server);
+            if (it == g_servers.end()) { reply_call(request.call); continue; }
+            g_exec_requests[it->second.sd] = std::move(request);
+            c.r[2] = it->second.sd;
+            break;
+        }
+    });
+    def("sifcmd", 21, "sceSifExecRequest", [](iop::Cpu &c) {
+        const std::uint32_t sd = arg(c, 0);
+        auto req = g_exec_requests.find(sd);
+        iop::kernel::Thread *t = iop::kernel::current();
+        if (req == g_exec_requests.end() || !t) { c.r[2] = 0; return; }
+        const Request request = req->second;
+        g_exec_requests.erase(req);
+        const std::uint32_t server = request.call.server_data ^ kServerXor;
+        const Server &s = g_servers[server];
+        if (s.buf && !request.data.empty()) std::memcpy(iop::ram_ptr(s.buf), request.data.data(), request.data.size());
+        t->rpc_server = server;
+        g_held_calls[server] = request.call;
+        g_exec_return[t->id] = c.r[31];
+        c.r[4] = request.call.rpc_number;
+        c.r[5] = s.buf;
+        c.r[6] = request.size;
+        c.r[31] = g_exec_finish_stub;
+        c.pc = s.func;
+        c.npc = c.pc + 4;
     });
     def("sifcmd", 22, "sceSifRpcLoop", [](iop::Cpu &c) {
         iop::kernel::Thread *t = iop::kernel::current();

@@ -10,6 +10,8 @@ struct Params {
 @group(0) @binding(5) var<storage, read_write> scratch: array<u32>;
 @group(0) @binding(6) var<storage, read> cache: array<u32>;
 @group(0) @binding(7) var<storage, read_write> decoded: array<u32>;
+// [Projeto N] texturas HD (pacotes do PCSX2): cores 0xAABBGGRR, alfa na escala do PS2
+@group(0) @binding(8) var<storage, read> hdtex: array<u32>;
 
 override SCALE: u32 = 1u;
 
@@ -399,7 +401,16 @@ fn display(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (prm(7u) != 0u) {
         sy = gid.y / 2u;
     }
-    var c = read_sample(psm, prm(0u), prm(1u), prm(3u) + gid.x / SCALE, prm(4u) + sy / SCALE, (sy % SCALE) * SCALE + gid.x % SCALE);
+    // [Projeto N] jogo desenhando so um campo (SCANMSK): mostra so as linhas recem-desenhadas, cada uma duplicada
+    // (as outras guardam um quadro antigo que a TV entrelacada nunca mostraria)
+    var row = prm(4u) + sy / SCALE;
+    if (prm(9u) != 0u && prm(7u) == 0u) {
+        let parity = select(0u, 1u, prm(9u) == 1u);
+        if ((row & 1u) != parity) {
+            row = row ^ 1u;
+        }
+    }
+    var c = read_sample(psm, prm(0u), prm(1u), prm(3u) + gid.x / SCALE, row, (sy % SCALE) * SCALE + gid.x % SCALE);
     if (psm == PSMCT16 || psm == PSMCT16S) {
         c = ((c & 0x1Fu) << 3u) | ((c & 0x3E0u) << 6u) | ((c & 0x7C00u) << 9u);
     }
@@ -438,6 +449,10 @@ struct Setup {
     clut: u32,
     zmax: u32,
     dec: u32,
+    hd: u32,
+    hdsize: u32,
+    hdorg: u32,
+    hdreg: u32,
     tf: Fmt,
     ff: Fmt,
     zf: Fmt,
@@ -459,6 +474,9 @@ const F_FBA: u32 = 4096u;
 const F_TCC: u32 = 8192u;
 const F_BILINEAR: u32 = 16384u;
 const F_AEM: u32 = 32768u;
+var<private> resampled: bool = false;  // copia com escala perto de 1 (448 linhas para 512): le cada amostra no lugar certo
+var<private> stretched: bool = false;  // textura que nao cai 1:1 na tela
+const F_RT: u32 = 65536u;  // [Projeto N] textura desenhada pelo proprio jogo, com SCALE x SCALE amostras diferentes por texel
 
 fn load_setup(at: u32) -> Setup {
     var s: Setup;
@@ -493,6 +511,10 @@ fn load_setup(at: u32) -> Setup {
     s.clut = data[at + 22u];
     s.zmax = data[at + 23u];
     s.dec = data[at + 24u];
+    s.hd = data[at + 25u];
+    s.hdsize = data[at + 26u];
+    s.hdorg = data[at + 27u];
+    s.hdreg = data[at + 28u];
     s.tf = fmt_of(s.tpsm, s.tbp, s.tbw);
     s.ff = fmt_of(s.fpsm, s.fbp, s.fbw);
     s.zf = fmt_of(s.zpsm, s.zbp, s.fbw);
@@ -605,7 +627,65 @@ fn convert(s: Setup, raw: u32) -> u32 {
     }
 }
 
+// [Projeto N] divisao inteira arredondando para baixo (funciona com negativos)
+fn fdiv(a: i32, b: i32) -> i32 {
+    var q = a / b;
+    if ((a % b) != 0 && ((a < 0) != (b < 0))) {
+        q = q - 1;
+    }
+    return q;
+}
+
+// [Projeto N] le um texel da textura HD; hx/hy em texels HD. O modo de borda (repeat/clamp/region)
+// e aplicado no espaco da textura original e depois volta para o texel HD correspondente.
+fn hd_fetch(s: Setup, hx: i32, hy: i32, kx: i32, ky: i32) -> u32 {
+    let ox = fdiv(hx, kx);
+    let oy = fdiv(hy, ky);
+    // imagem HD cobre o retangulo [hdorg, hdorg + hdreg) da textura original (regiao do CLAMP ou a textura toda)
+    let rx = min(u32(max(i32(texel_x(s, ox)) - i32(s.hdorg & 0xFFFFu), 0)), max(s.hdreg & 0xFFFFu, 1u) - 1u);
+    let ry = min(u32(max(i32(texel_y(s, oy)) - i32(s.hdorg >> 16u), 0)), max(s.hdreg >> 16u, 1u) - 1u);
+    let x = rx * u32(kx) + u32(hx - ox * kx);
+    let y = ry * u32(ky) + u32(hy - oy * ky);
+    let w = s.hdsize & 0xFFFFu;
+    return hdtex[s.hd + y * w + x];
+}
+
+fn sample_hd(s: Setup, uin: f32, vin: f32) -> u32 {
+    let kx = max(i32((s.hdsize & 0xFFFFu) / max(s.hdreg & 0xFFFFu, 1u)), 1);
+    let ky = max(i32((s.hdsize >> 16u) / max(s.hdreg >> 16u, 1u)), 1);
+    if (!has(s, F_BILINEAR)) {
+        return hd_fetch(s, i32(floor(uin * f32(kx))), i32(floor(vin * f32(ky))), kx, ky);
+    }
+    let u = uin * f32(kx) - 0.5;
+    let v = vin * f32(ky) - 0.5;
+    let x0 = i32(floor(u));
+    let y0 = i32(floor(v));
+    return blend4(hd_fetch(s, x0, y0, kx, ky), hd_fetch(s, x0 + 1, y0, kx, ky), hd_fetch(s, x0, y0 + 1, kx, ky), hd_fetch(s, x0 + 1, y0 + 1, kx, ky), u - f32(x0), v - f32(y0));
+}
+
+// [Projeto N] amostra (hx, hy) de uma textura desenhada pelo jogo, contada em amostras e nao em texels
+fn fetch_rt(s: Setup, hx: i32, hy: i32) -> u32 {
+    let n = i32(SCALE);
+    let x = fdiv(hx, n);
+    let y = fdiv(hy, n);
+    return fetch(s, x, y, u32(hy - y * n) * SCALE + u32(hx - x * n));
+}
+
 fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
+    if (resampled) {
+        let n = f32(SCALE);
+        if (!has(s, F_BILINEAR)) {
+            return fetch_rt(s, i32(floor(uin * n + 0.02)), i32(floor(vin * n + 0.02)));
+        }
+        let u = (uin - 0.5) * n;
+        let v = (vin - 0.5) * n;
+        let x0 = i32(floor(u));
+        let y0 = i32(floor(v));
+        return blend4(fetch_rt(s, x0, y0), fetch_rt(s, x0 + 1, y0), fetch_rt(s, x0, y0 + 1), fetch_rt(s, x0 + 1, y0 + 1), u - f32(x0), v - f32(y0));
+    }
+    if (s.hd != 0xFFFFFFFFu) {
+        return sample_hd(s, uin, vin);
+    }
     if (!has(s, F_BILINEAR)) {
         return fetch(s, i32(floor(uin)), i32(floor(vin)), k);
     }
@@ -756,7 +836,13 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
             u = at.s / q * f32(1u << s.tw);
             v = at.t / q * f32(1u << s.th);
         }
-        let t = sample(s, u, v, k);
+        // [Projeto N] textura desenhada pelo jogo e ampliada ou girada (sombras dos personagens): a amostra k segue a
+        // posicao na tela, nao na textura, e virava uma grade de pontos. A amostra 0 e a imagem de 1x.
+        var tk = k;
+        if (stretched) {
+            tk = 0u;
+        }
+        let t = sample(s, u, v, tk);
         let tr = i32(t & 0xFFu);
         let tg = i32((t >> 8u) & 0xFFu);
         let tb = i32((t >> 16u) & 0xFFu);
@@ -925,7 +1011,7 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
 }
 
 const PRIM_WORDS: u32 = 28u;
-const SETUP_WORDS: u32 = 25u;
+const SETUP_WORDS: u32 = 29u;
 
 fn fat(i: u32) -> f32 {
     return bitcast<f32>(data[i]);
@@ -953,9 +1039,31 @@ fn edge_in(w: f32, inclusive: u32) -> bool {
     return w > 0.0 || (w == 0.0 && inclusive != 0u);
 }
 
+// [Projeto N] posicao do vertice n na textura, em texels
+fn vertex_uv(p: u32, n: u32, s: Setup) -> vec2<f32> {
+    let t = vertex_tex(p, n);
+    if (has(s, F_FST)) {
+        return t.xy / 16.0;
+    }
+    var q = t.z;
+    if (q == 0.0) {
+        q = 1.0;
+    }
+    return vec2<f32>(t.x / q * f32(1u << s.tw), t.y / q * f32(1u << s.th));
+}
+
+// quase 1:1: cada aresta anda na textura o mesmo que na tela, com folga para telas distorcidas de leve
+fn follows(duv: vec2<f32>, dxy: vec2<f32>) -> bool {
+    let e = abs(duv - dxy);
+    let room = max(abs(dxy.x), abs(dxy.y)) * 0.25 + 1.0;
+    return e.x <= room && e.y <= room;
+}
+
 fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
     let kind = data[p + 1u];
     var at: Attr;
+    stretched = false;
+    resampled = false;
     switch kind {
         case 0u {
             let x0 = fat(p + 4u);
@@ -973,7 +1081,14 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
                 return;
             }
             let w2 = 1.0 - w0 - w1;
-            let c = vertex_attr(p, 0u) * w0 + vertex_attr(p, 1u) * w1 + vertex_attr(p, 2u) * w2;
+            if (SCALE > 1u && has(s, F_RT)) {
+                let t0 = vertex_uv(p, 0u, s);
+                stretched = !(follows(vertex_uv(p, 1u, s) - t0, vec2<f32>(x1 - x0, y1 - y0)) && follows(vertex_uv(p, 2u, s) - t0, vec2<f32>(x2 - x0, y2 - y0)));
+            }
+            // [Projeto N] por diferencas: com os tres vertices iguais da o valor exato. A soma dos pesos arredondava 1 para
+            // 0,9999 e o corte para inteiro virava 0 (falhas no volume de sombra, que conta de 1 em 1).
+            let c0 = vertex_attr(p, 0u);
+            let c = c0 + (vertex_attr(p, 1u) - c0) * w1 + (vertex_attr(p, 2u) - c0) * w2;
             let t = vertex_tex(p, 0u) * w0 + vertex_tex(p, 1u) * w1 + vertex_tex(p, 2u) * w2;
             at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w, z_at(p, fat(p + 25u) * w1 + fat(p + 26u) * w2));
         }
@@ -997,14 +1112,16 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
                 du = du / q * f32(1u << s.tw);
                 dv = dv / q * f32(1u << s.th);
             }
+            stretched = SCALE > 1u && has(s, F_RT) && (abs(du) < abs(dx) * 0.75 || abs(dv) < abs(dy) * 0.75);
             var ux = px;
             var uy = py;
             let direct = s.tpsm == 0x00u || s.tpsm == 0x01u || s.tpsm == 0x02u || s.tpsm == 0x0Au || s.tpsm >= 0x30u;
             let point = has(s, F_TME) && (!has(s, F_BILINEAR) || direct);
-            if (point && abs(du) >= abs(dx) * 0.999) {
+            resampled = SCALE > 1u && has(s, F_RT) && !stretched && (abs(du) < abs(dx) * 0.999 || abs(dv) < abs(dy) * 0.999);
+            if (point && !resampled && abs(du) >= abs(dx) * 0.999) {
                 ux = f32(x);
             }
-            if (point && abs(dv) >= abs(dy) * 0.999) {
+            if (point && !resampled && abs(dv) >= abs(dy) * 0.999) {
                 uy = f32(y);
             }
             let cx = f32(x);

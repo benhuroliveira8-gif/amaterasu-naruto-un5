@@ -461,6 +461,29 @@ float u2f(std::uint32_t v) {
     return f;
 }
 
+// [Projeto N] diagnostico: XGKICK com registrador que nao existe no GS ou maior que a memoria (pacote estragado)
+void pn_check_kick(Unit &u, std::uint32_t start, std::uint32_t q, std::uint32_t count, const Reg128 &tag, std::uint32_t body) {
+    static int left = 40;
+    if (left <= 0) return;
+    const char *why = count + body > u.data_qwords ? "maior que a memoria" : nullptr;
+    std::uint32_t reg = 0;
+    std::uint32_t nreg = static_cast<std::uint32_t>(tag.d[0] >> 60) & 0xFu;
+    if (!nreg) nreg = 16;
+    if (!why && ((tag.d[0] >> 58) & 3u) == 0)
+        for (std::uint32_t i = 0; i < body && !why; ++i) {
+            if (((tag.d[1] >> ((i % nreg) * 4)) & 0xFu) != 0xEu) continue;
+            std::uint64_t a;
+            std::memcpy(&a, qword(u, q + i) + 8, 8);
+            reg = static_cast<std::uint32_t>(a & 0xFFu);
+            if (reg == 0x0B || (reg >= 0x10 && reg <= 0x13) || (reg >= 0x1D && reg <= 0x21) || (reg >= 0x23 && reg <= 0x33) || (reg >= 0x55 && reg <= 0x5F) || (reg >= 0x63 && reg <= 0x6D) || (reg >= 0x80 && reg != 0xEE))
+                why = "registrador inexistente";
+        }
+    if (!why) return;
+    --left;
+    std::fprintf(stderr, "[pn-lixo] quadro %llu: XGKICK em %03x, tag em %03x (%u qw antes): %s %02x; tag %016llx %016llx corpo %u; tpc %x\n", static_cast<unsigned long long>(ps2::frame_count()), start,
+                 (q - 1) & (u.data_qwords - 1), count - 1, why, reg, static_cast<unsigned long long>(tag.d[0]), static_cast<unsigned long long>(tag.d[1]), body, u.regs ? u.regs->tpc : 0u);
+}
+
 void xgkick(Unit &u, std::uint32_t address) {
     if (g_reference_dry) return;
     std::uint8_t buffer[16 * 1024 + 16];
@@ -478,6 +501,7 @@ void xgkick(Unit &u, std::uint32_t address) {
         std::uint32_t nreg = static_cast<std::uint32_t>(tag.d[0] >> 60) & 0xFu;
         if (!nreg) nreg = 16;
         std::uint32_t body = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        pn_check_kick(u, address & (u.data_qwords - 1), q, count, tag, body);
         for (std::uint32_t i = 0; i < body && count < u.data_qwords; ++i, ++q, ++count)
             std::memcpy(buffer + count * 16, qword(u, q), 16);
         done = eop;
