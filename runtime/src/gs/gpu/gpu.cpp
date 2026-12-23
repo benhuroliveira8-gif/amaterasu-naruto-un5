@@ -1,3 +1,4 @@
+#include "pn_smaa.hpp"  // [Projeto N] suavizacao SMAA
 #include "../pn_texhash.hpp"  // [Projeto N] texturas HD
 #include "pn_texdump.hpp"  // [Projeto N] gravacao de texturas
 #include "gpu.hpp"
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -60,6 +62,11 @@ std::uint32_t g_surface_width = 0, g_surface_height = 0;
 bool g_surface_hidden = false;
 WGPURenderPipeline g_blit = nullptr;
 WGPUBindGroup g_blit_group = nullptr;
+WGPURenderPipeline g_blit_raw = nullptr;  // [Projeto N] imagem sem escala, entrada do SMAA
+WGPUBindGroupLayout g_blit_layout = nullptr;
+WGPUTextureView g_blit_smoothed = nullptr;  // imagem do SMAA ligada ao g_blit_group
+bool g_smaa_now = false;
+std::atomic<bool> g_sharp_shadows{std::getenv("PN_SOMBRA_ANTIGA") == nullptr};
 WGPUBuffer g_blit_params = nullptr;
 std::uint32_t g_field = 0, g_last_width = 0, g_last_height = 0;
 bool g_have_previous = false;
@@ -619,7 +626,7 @@ void flush_batch() {
     if (g_scale > 1)  // [Projeto N] F_RT: aqui os lotes anteriores ja marcaram o que desenharam
         for (std::size_t at = 0; at + kSetupWords <= b.setups.size(); at += kSetupWords) {
             std::uint32_t *w = b.setups.data() + at;
-            if ((w[0] & 2u) && !(w[0] & 65536u) && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << (w[15] & 0xFFu)) - 1, (1 << (w[15] >> 8)) - 1))) w[0] |= 65536u;
+            if ((w[0] & 2u) && !(w[0] & 65536u) && w[25] == 0xFFFFFFFFu && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << (w[15] & 0xFFu)) - 1, (1 << (w[15] >> 8)) - 1))) w[0] |= 65536u;
         }
     plan_decodes(prims);
     const std::uint32_t prim_offset = arena_append(b.prims.data(), b.prims.size() * 4);
@@ -987,6 +994,22 @@ void submit(WGPUTextureView present_view = nullptr) {
         wgpuCommandEncoderResolveQuerySet(enc, g_queries, 0, 2, g_query_resolve, 0);
         wgpuCommandEncoderCopyBufferToBuffer(enc, g_query_resolve, 0, g_query_read, 0, 16);
     }
+    if (present_view && g_smaa_now) {
+        WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        color.view = smaa::input();
+        color.loadOp = WGPULoadOp_Clear;
+        color.storeOp = WGPUStoreOp_Store;
+        WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rd.colorAttachmentCount = 1;
+        rd.colorAttachments = &color;
+        WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
+        wgpuRenderPassEncoderSetPipeline(rp, g_blit_raw);
+        wgpuRenderPassEncoderSetBindGroup(rp, 0, g_blit_group, 0, nullptr);
+        wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+        wgpuRenderPassEncoderEnd(rp);
+        wgpuRenderPassEncoderRelease(rp);
+        smaa::encode(enc);
+    }
     if (present_view) {
         WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
         color.view = present_view;
@@ -1117,6 +1140,7 @@ std::uint32_t make_setup(const State &st, std::uint64_t attr, std::uint32_t *w) 
     w[21] = static_cast<std::uint32_t>(st.fogcol) & 0xFFFFFFu;
     w[22] = g_clut_slot;
     if ((attr & 0x10u) && g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << (w[15] & 0xFFu)) - 1, (1 << (w[15] >> 8)) - 1))) w[0] |= 65536u;  // [Projeto N] F_RT
+    if ((attr & 0x10u) && g_scale > 1 && g_sharp_shadows.load(std::memory_order_relaxed) && ((c.tex0 >> 20) & 0x3Fu) == 1u && (c.tex0 & 0x3FFFu) == 0x3800u && (c.frame & 0x1FFu) == 0) w[0] |= 131072u;  // F_SHARP
     if ((attr & 0x10u) && pn_tex::enabled()) {  // [Projeto N] desenho com textura: grava a textura (se veio de um envio do EE)
         const std::uint32_t ptw = w[15] & 0xFFu, pth = w[15] >> 8;
         if (!rendered(pages(w[12], w[13], w[14], 0, 0, (1 << ptw) - 1, (1 << pth) - 1))) pn_tex::on_draw(c.tex0);
@@ -1125,11 +1149,16 @@ std::uint32_t make_setup(const State &st, std::uint64_t attr, std::uint32_t *w) 
     w[26] = 0;
     w[27] = 0;
     w[28] = 0;
-    if ((attr & 0x10u) && g_hd_on && pn_hd::live()) {  // [Projeto N] textura com versao HD no pacote: usa a da GPU (ou pede para carregar)
+    if ((attr & 0x10u) && g_hd_on) {  // [Projeto N] textura com versao HD no pacote: usa a da GPU (ou pede para carregar)
         const std::uint32_t ptw = w[15] & 0xFFu, pth = w[15] >> 8;
-        if (!rendered(pages(w[12], w[13], w[14], 0, 0, (1 << ptw) - 1, (1 << pth) - 1))) {
+        // Pagina que tambem recebeu desenho: so vale para texturas com paleta (icones enviados por cima dos efeitos de luz);
+        // o nome e o hash dos texels, entao so casa se for mesmo a textura.
+        const std::uint32_t kind = w[14];
+        const bool indexed = (kind == 0x13u || kind == 0x14u) && ptw <= 9 && pth <= 9;
+        if (indexed || !rendered(pages(w[12], w[13], w[14], 0, 0, (1 << ptw) - 1, (1 << pth) - 1))) {
             const std::string *name = pn_hd::cached_name(c.tex0, st.texa, c.clamp);
-            if (name && pn_hd::in_pack(*name)) {
+            if (name) name = pn_hd::with_buttons(*name, pn_hd::replacement(*name));
+            if (name) {
                 // retangulo que a imagem HD cobre: a regiao do CLAMP (nomes "-r") ou a textura inteira
                 const pn_hd::Region reg = pn_hd::region_for(c.tex0, c.clamp);
                 const std::uint32_t rx = reg.hx ? reg.x0 : 0u, ry = reg.hy ? reg.y0 : 0u;
@@ -1137,12 +1166,13 @@ std::uint32_t make_setup(const State &st, std::uint64_t attr, std::uint32_t *w) 
                 HdTex &t = g_hd_map[*name];
                 if (t.w) {
                     w[25] = t.offset;
+                    w[0] &= ~(65536u | 131072u);  // nao e mais uma imagem desenhada pelo jogo
                     w[26] = t.w | (t.h << 16);
                     w[27] = rx | (ry << 16);
                     w[28] = rw | (rh << 16);
                 } else if (!t.requested && !t.failed) {
                     t.requested = true;
-                    pn_hd::request(*name, rw, rh, g_hd_cap);
+                    pn_hd::request(*name, rw, rh, g_hd_cap, c.tex0, st.texa);
                 }
             }
         }
@@ -1334,7 +1364,7 @@ bool init(Mode m) {
         if (g_hd_on) {
             WGPULimits lim = WGPU_LIMITS_INIT;
             wgpuDeviceGetLimits(g_device, &lim);
-            bytes = std::min<std::uint64_t>({lim.maxStorageBufferBindingSize, lim.maxBufferSize, 1ull << 30}) & ~255ull;
+            bytes = std::min<std::uint64_t>({lim.maxStorageBufferBindingSize, lim.maxBufferSize, pn_hd::has_images() ? 1ull << 30 : 64ull << 20}) & ~255ull;  // sem pacote: so os botoes
             g_hd_cap = g_scale >= 3 ? 4u : 2u;
             if (const char *f = std::getenv("PN_TEX_HD_FATOR")) g_hd_cap = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(f)), 1u, 8u);
             std::fprintf(stderr, "[pn-hd] buffer de texturas HD: %llu MB, fator maximo %ux\n", static_cast<unsigned long long>(bytes >> 20), g_hd_cap);
@@ -1658,9 +1688,9 @@ void texflush() { ++g_texflushes; }
 // [Projeto N] manda para a GPU as texturas HD que terminaram de carregar
 void pn_hd_poll() {
     if (!g_hd_on) return;
-    static bool last_live = true;
-    if (pn_hd::live() != last_live) {  // F4: refaz os setups ja guardados
-        last_live = pn_hd::live();
+    static int last_live = 3;
+    if (const int now = (pn_hd::live() ? 1 : 0) + (pn_hd::words_live() ? 2 : 0) + static_cast<int>(pn_hd::buttons_version()) * 4; now != last_live) {  // F4 ou menu: refaz os setups ja guardados
+        last_live = now;
         ++g_setup_generation;
     }
     pn_hd::Loaded l;
@@ -1828,6 +1858,28 @@ void configure_surface() {
     wgpuSurfaceConfigure(g_surface, &config);
 }
 
+bool bind_smoothed(WGPUTextureView smoothed) {
+    if (!smoothed) return false;
+    if (smoothed == g_blit_smoothed && g_blit_group) return true;
+    if (g_blit_group) wgpuBindGroupRelease(g_blit_group);
+    WGPUBindGroupEntry be[3] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+    be[0].binding = 0;
+    be[0].buffer = g_scratch;
+    be[0].size = WGPU_WHOLE_SIZE;
+    be[1].binding = 1;
+    be[1].buffer = g_blit_params;
+    be[1].size = 32;
+    be[2].binding = 2;
+    be[2].textureView = smoothed;
+    WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bd.layout = g_blit_layout;
+    bd.entryCount = 3;
+    bd.entries = be;
+    g_blit_group = wgpuDeviceCreateBindGroup(g_device, &bd);
+    g_blit_smoothed = smoothed;
+    return g_blit_group != nullptr;
+}
+
 bool attach_surface(const SurfaceTarget &target) {
     if (g_mode != Mode::primary || !g_device) return false;
     WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
@@ -1894,20 +1946,24 @@ bool attach_surface(const SurfaceTarget &target) {
     WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
     md.nextInChain = &source.chain;
     WGPUShaderModule module = wgpuDeviceCreateShaderModule(g_device, &md);
-    WGPUBindGroupLayoutEntry le[2] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+    WGPUBindGroupLayoutEntry le[3] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
     le[0].binding = 0;
     le[0].visibility = WGPUShaderStage_Fragment;
     le[0].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
     le[1].binding = 1;
     le[1].visibility = WGPUShaderStage_Fragment;
     le[1].buffer.type = WGPUBufferBindingType_Uniform;
+    le[2].binding = 2;
+    le[2].visibility = WGPUShaderStage_Fragment;
+    le[2].texture.sampleType = WGPUTextureSampleType_Float;
+    le[2].texture.viewDimension = WGPUTextureViewDimension_2D;
     WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    ld.entryCount = 2;
+    ld.entryCount = 3;
     ld.entries = le;
-    WGPUBindGroupLayout layout = wgpuDeviceCreateBindGroupLayout(g_device, &ld);
+    g_blit_layout = wgpuDeviceCreateBindGroupLayout(g_device, &ld);
     WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     pld.bindGroupLayoutCount = 1;
-    pld.bindGroupLayouts = &layout;
+    pld.bindGroupLayouts = &g_blit_layout;
     WGPUPipelineLayout pipeline_layout = wgpuDeviceCreatePipelineLayout(g_device, &pld);
     WGPUColorTargetState color = WGPU_COLOR_TARGET_STATE_INIT;
     color.format = g_surface_format;
@@ -1922,23 +1978,13 @@ bool attach_surface(const SurfaceTarget &target) {
     rd.vertex.entryPoint = view("vs");
     rd.fragment = &fragment;
     g_blit = wgpuDeviceCreateRenderPipeline(g_device, &rd);
+    fragment.entryPoint = view("fs_raw");
+    color.format = WGPUTextureFormat_RGBA8Unorm;
+    g_blit_raw = wgpuDeviceCreateRenderPipeline(g_device, &rd);
     wgpuShaderModuleRelease(module);
     wgpuPipelineLayoutRelease(pipeline_layout);
     g_blit_params = make_buffer(32, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
-    WGPUBindGroupEntry be[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
-    be[0].binding = 0;
-    be[0].buffer = g_scratch;
-    be[0].size = WGPU_WHOLE_SIZE;
-    be[1].binding = 1;
-    be[1].buffer = g_blit_params;
-    be[1].size = 32;
-    WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bd.layout = layout;
-    bd.entryCount = 2;
-    bd.entries = be;
-    g_blit_group = wgpuDeviceCreateBindGroup(g_device, &bd);
-    wgpuBindGroupLayoutRelease(layout);
-    return g_blit != nullptr;
+    return g_blit != nullptr && g_blit_raw != nullptr && bind_smoothed(smaa::prepare(g_device, g_queue, 0, 0));
 }
 
 void resize_surface(std::uint32_t width, std::uint32_t height) {
@@ -1950,6 +1996,8 @@ void resize_surface(std::uint32_t width, std::uint32_t height) {
 }
 
 bool has_surface() { return g_surface != nullptr; }
+
+void set_sharp_shadows(bool on) { g_sharp_shadows.store(on); }  // [Projeto N] vale na hora: a sombra e refeita a cada quadro
 
 // [Projeto N] menu por cima da imagem e vsync
 void set_overlay(bool (*wants)(), void (*draw)(WGPUDevice, WGPUQueue, WGPUTextureFormat, WGPURenderPassEncoder, std::uint32_t, std::uint32_t)) {
@@ -1978,7 +2026,10 @@ bool present(const DisplaySource &src) {
     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
     const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
-    const std::uint32_t blit[8] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
+    std::uint32_t options = ps2::video_options();
+    if ((options & 4u) && !bind_smoothed(smaa::prepare(g_device, g_queue, src.width * g_scale, src.height * g_scale))) options = (options & ~4u) | 1u;  // sem SMAA: usa a rapida
+    g_smaa_now = (options & 4u) != 0;
+    const std::uint32_t blit[8] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), options};
     wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, blit, sizeof blit);
     ++g_field;
     g_have_previous = true;

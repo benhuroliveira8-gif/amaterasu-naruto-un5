@@ -10,6 +10,10 @@
 
 namespace ps2 {
 
+// [Amaterasu] chamada na entrada das funcoes de texto do jogo (eerecomp --text-hook): se houver traducao para o
+// texto apontado pelo registrador, aponta para ela. Ver src/pn_traducao.cpp.
+void text_hook(Cpu &c, int reg);
+
 using UnitFn = void (*)(Cpu &, std::uint32_t entry, std::uint32_t depth);
 
 inline constexpr std::uint32_t kMaxDepth = 192;

@@ -11,18 +11,28 @@ YOU NEED
 
 HOW TO PLAY
   1. Extract the whole folder. Don't open it from inside the .zip.
-  2. Open Amaterasu.exe, pick your ISO ("Escolher...") and click "Montar o jogo".
+  2. Open Amaterasu.exe, pick your ISO and click "Build the game".
   3. Wait. If you close it, it carries on from where it stopped.
-  4. Click "Jogar agora". From then on, Amaterasu.exe starts the game directly.
+  4. Click "Play now". From then on, Amaterasu.exe starts the game directly.
   Keep the ISO: the game reads its data from it.
 
-  The menus are in Portuguese for now. F1 opens the settings, F11 toggles full
-  screen, F4 toggles HD textures, F9 saves a screenshot in "capturas".
+  F1 opens the settings: graphics, display, audio, controls and saves. The menus
+  follow the Windows language (English or Portuguese); you can change it there.
+  F5 saves anywhere, F8 loads it back, hold Tab to fast-forward.
+  F11 toggles full screen, F4 toggles HD textures, F9 saves a screenshot in
+  "capturas". Backups of the memory card are kept in "save\copias".
+
+UPDATING
+  Close the game, extract the new package over the old folder, open Amaterasu.exe
+  and build again. Your saves and settings are kept.
+
+BRAZILIAN PORTUGUESE TRANSLATION
+  Set the game to SPANISH and turn on F1 > Graphics > "Game in Portuguese".
 
 HD TEXTURES (optional)
   All credit to yamijpg. Download the pack from the author's page:
   https://gbatemp.net/threads/naruto-shippuden-ultimate-ninja-5-sles-55605-hd-texture-pack.683847/
 
 PROBLEMS?
-  Send a screenshot (F9) and logs\jogo.log. Do NOT send estado.bin or
-  motor\un5.exe: both contain parts of the game.
+  Send a screenshot (F9) and logs\jogo.log. Do NOT send estado.bin, the
+  "estados" folder or motor\un5.exe: they contain parts of the game.

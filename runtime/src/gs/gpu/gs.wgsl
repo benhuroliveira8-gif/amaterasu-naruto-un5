@@ -476,6 +476,7 @@ const F_BILINEAR: u32 = 16384u;
 const F_AEM: u32 = 32768u;
 var<private> resampled: bool = false;  // copia com escala perto de 1 (448 linhas para 512): le cada amostra no lugar certo
 var<private> stretched: bool = false;  // textura que nao cai 1:1 na tela
+const F_SHARP: u32 = 131072u;  // [Projeto N] sombra dos personagens (256x256 ampliada para a tela): usa todas as amostras
 const F_RT: u32 = 65536u;  // [Projeto N] textura desenhada pelo proprio jogo, com SCALE x SCALE amostras diferentes por texel
 
 fn load_setup(at: u32) -> Setup {
@@ -1118,6 +1119,10 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             let direct = s.tpsm == 0x00u || s.tpsm == 0x01u || s.tpsm == 0x02u || s.tpsm == 0x0Au || s.tpsm >= 0x30u;
             let point = has(s, F_TME) && (!has(s, F_BILINEAR) || direct);
             resampled = SCALE > 1u && has(s, F_RT) && !stretched && (abs(du) < abs(dx) * 0.999 || abs(dv) < abs(dy) * 0.999);
+            if (stretched && has(s, F_SHARP)) {
+                stretched = false;
+                resampled = true;
+            }
             if (point && !resampled && abs(du) >= abs(dx) * 0.999) {
                 ux = f32(x);
             }

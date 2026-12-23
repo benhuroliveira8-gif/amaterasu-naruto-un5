@@ -1,0 +1,14 @@
+Tradução para o português do Brasil (Projeto Amaterasu)
+
+COMO USAR
+  Deixe o jogo em ESPANHOL e ligue F1 > Gráficos > "Jogo em português".
+  No Windows em português ela já vem ligada.
+
+O QUE TEM AQUI
+  pt-br.txt   as frases em português. Cada uma é ligada a um código, sem o
+              texto original do jogo.
+  palavras    só as palavras desenhadas por nós (botões, placas, golpes). O
+              jogo as coloca por cima das imagens do seu próprio disco.
+
+Tradução de fã, sem fins lucrativos. As vozes continuam as originais.
+Achou um erro? Abra uma Issue com a foto (F9).

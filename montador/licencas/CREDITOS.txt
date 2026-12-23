@@ -7,3 +7,6 @@ Menu: Dear ImGui, de Omar Cornut e colaboradores (MIT)
 xxHash, de Yann Collet (BSD-2). stb_image, de Sean Barrett (dominio publico/MIT)
 SDL2 (zlib). wgpu-native (MIT/Apache 2.0)
 Compilador portatil: Zig (MIT), com clang/LLVM e libc++ (Apache 2.0 com excecao LLVM) e mingw-w64
+Traducao para o portugues: Projeto Amaterasu. Palavras desenhadas com fontes livres (licencas OFL e Apache 2.0): Amaranth, Arimo,
+  Bangers, Caveat Brush, Fira Sans, Kaushan Script, Liberation Sans Narrow, Libre Bodoni, M PLUS Rounded, Old Standard TT,
+  Oleo Script, Patrick Hand, Permanent Marker, Sriracha

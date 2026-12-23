@@ -58,10 +58,22 @@ struct Loaded {
 };
 // Nome da textura atual (com cache; recalcula quando a memoria muda). nullptr se o pacote esta desligado.
 const std::string *cached_name(std::uint64_t tex0, std::uint64_t texa, std::uint64_t clamp);
-bool in_pack(const std::string &name);
+// Chave da imagem que substitui a textura: a versao em portugues (se ligada) ou a do pacote HD (se ligado); nullptr = nenhuma.
+const std::string *replacement(const std::string &name);
+// Imagens com palavras em portugues (traducao/imagens): acompanham "Textos em portugues" do menu.
+void set_words(bool on);
+bool words_live();
+// Botoes do controle: map = uma letra por tipo de icone (ver pn_botoes.hpp); vazio = simbolos do PlayStation.
+void set_buttons(const std::string &map);
+unsigned buttons_version();
+// Se a textura mostra botoes e a troca esta ligada: chave da imagem com os botoes trocados, feita a partir de "base"
+// (a imagem que ja a substituia, ou nullptr = a propria textura do jogo). Senao devolve "base".
+const std::string *with_buttons(const std::string &name, const std::string *base);
+// Existe pacote HD ou imagens em portugues? (define o tamanho do buffer na GPU)
+bool has_images();
 // Pede para carregar a versao HD em segundo plano: tw/th = tamanho da textura original em texels,
 // cap = fator maximo de aumento guardado na GPU (a imagem e reduzida se o pacote tiver mais).
-void request(const std::string &name, std::uint32_t tw, std::uint32_t th, std::uint32_t cap);
+void request(const std::string &name, std::uint32_t tw, std::uint32_t th, std::uint32_t cap, std::uint64_t tex0, std::uint64_t texa);
 bool pop_ready(Loaded &out);
 
 }  // namespace pn_hd

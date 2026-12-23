@@ -31,3 +31,11 @@ texturas_*/
 *.o
 *.obj
 montagem_temp/
+
+# traducoes: derivadas do texto do jogo
+traducao/imagens/
+traducao/anotar.txt
+traducao/faltando.txt
+estados/
+copias/
+!traducao/palavras/*.png

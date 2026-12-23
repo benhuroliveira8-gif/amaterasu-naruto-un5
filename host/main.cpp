@@ -108,13 +108,14 @@ bool find_disc() {
     std::string &disc = pn_menu::cfg().disc;
     if (std::filesystem::exists(disc, ec)) return true;
 #ifdef _WIN32
-    if (MessageBoxW(nullptr, L"N\u00e3o encontrei a ISO do seu disco. Ela mudou de lugar?\n\nClique em OK para mostrar onde ela est\u00e1.",
+    if (MessageBoxW(nullptr, pn_menu::in_english() ? L"I could not find the ISO of your disc. Was it moved?\n\nClick OK to show where it is."
+                                                    : L"N\u00e3o encontrei a ISO do seu disco. Ela mudou de lugar?\n\nClique em OK para mostrar onde ela est\u00e1.",
                     L"Projeto Amaterasu Naruto UN5", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
         return false;
     char path[4096] = "";
     OPENFILENAMEA dialog{};
     dialog.lStructSize = sizeof dialog;
-    dialog.lpstrFilter = "Imagem do disco (*.iso)\0*.iso\0";
+    dialog.lpstrFilter = pn_menu::in_english() ? "Disc image (*.iso)\0*.iso\0" : "Imagem do disco (*.iso)\0*.iso\0";
     dialog.lpstrFile = path;
     dialog.nMaxFile = sizeof path;
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;

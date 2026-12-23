@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <vector>
 
@@ -334,14 +335,39 @@ void flush_cards() {
     Card &c = g_card;
     if (!c.dirty || ++c.quiet < 50) return;
     c.dirty = false;
-    std::ofstream out(g_options.memcard_path, std::ios::binary | std::ios::trunc);
+    // [Projeto N] grava ao lado e troca no fim: se o PC desligar no meio, o save antigo continua inteiro
+    const std::string temporary = g_options.memcard_path + ".novo";
+    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
     if (out) out.write(reinterpret_cast<const char *>(c.data.data()), static_cast<std::streamsize>(c.data.size()));
-    if (!out) {
+    out.close();
+    std::error_code ec;
+    if (out) std::filesystem::rename(temporary, g_options.memcard_path, ec);
+    if (!out || ec) {
         std::fprintf(stderr, "[mc] cannot write %s\n", g_options.memcard_path.c_str());
         return;
     }
-    out.close();
     if (g_options.on_memcard_saved) g_options.on_memcard_saved();
+}
+
+// [Projeto N] impressao do conteudo do cartao, guardada junto com os estados salvos
+std::uint64_t card_print() {
+    std::uint64_t h = 0xCBF29CE484222325ull;
+    for (std::size_t i = 0; i + 8 <= g_card.data.size(); i += 8) {
+        std::uint64_t v;
+        std::memcpy(&v, g_card.data.data() + i, 8);
+        h = (h ^ v) * 0x100000001B3ull;
+        h ^= h >> 29;
+    }
+    return h;
+}
+// O jogo guarda na memoria a lista de arquivos do cartao. Se o cartao mudou desde entao, finge que ele foi trocado,
+// para o jogo ler tudo de novo em vez de gravar por cima com a lista antiga.
+void card_swapped() { g_card.term = 0x55; }
+void reload_card() {  // copia de seguranca restaurada pelo menu
+    g_card.present = false;
+    g_card.dirty = false;
+    load_card();
+    card_swapped();
 }
 
 std::uint32_t read(std::uint32_t a) {

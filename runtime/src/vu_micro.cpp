@@ -486,6 +486,16 @@ void pn_check_kick(Unit &u, std::uint32_t start, std::uint32_t q, std::uint32_t 
 
 void xgkick(Unit &u, std::uint32_t address) {
     if (g_reference_dry) return;
+    // [Projeto N] Pacote de espera das sombras do UN5 (programas 00F0, 0380, 0820, 0848): XGKICK em 203h serve so para
+    // esperar o envio anterior; o corpo (204h = etiqueta do pacote seguinte, 205h) e gravado logo DEPOIS do XGKICK. No PS2
+    // o GIF le um quadword a cada 2 ciclos e ja encontra o RGBAQ novo; lendo tudo na hora vinha lixo, que as vezes virava
+    // ZBUF (blocos verdes na barra preta) ou SCANMSK (listras). O pacote seguinte (204h) repete o RGBAQ: pode ser pulado.
+    if ((address & 0x3FFu) == 0x203u) {
+        Reg128 tag, next;
+        std::memcpy(&tag, qword(u, 0x203u), 16);
+        std::memcpy(&next, qword(u, 0x204u), 16);
+        if (tag.d[0] == 0x1122C00000008002ull && tag.d[1] == 0xEEEEEEEEEEEEEEEEull && next.d[1] == 0xEEEEEEEEEEEEEEEEull) return;
+    }
     std::uint8_t buffer[16 * 1024 + 16];
     std::uint32_t q = address & (u.data_qwords - 1), count = 0;
     bool done = false;

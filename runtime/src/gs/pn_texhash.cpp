@@ -1,4 +1,5 @@
 // [Projeto N] Nomes de textura compativeis com os pacotes HD do PCSX2. Ver pn_texhash.hpp.
+#include "pn_botoes.hpp"
 #include "pn_texhash.hpp"
 
 #include "gs.hpp"
@@ -37,6 +38,14 @@ constexpr std::uint32_t PSMT8 = 0x13, PSMT4 = 0x14, PSMT8H = 0x1B, PSMT4HL = 0x2
 bool g_init = false, g_on = false;
 std::unordered_map<std::string, std::string> g_pack;  // nome (sem .png, minusculo) -> caminho do arquivo
 std::unordered_map<std::string, std::vector<std::string>> g_by_tex;  // hash da textura -> nomes completos
+// Imagens com palavras em portugues: nome da textura -> (arquivo, chave usada na GPU). Tem prioridade sobre o pacote HD.
+// Duas chaves por imagem: com o pacote HD por baixo ("#pt") ou com a textura do proprio jogo ("#pt0").
+struct Words {
+    std::string path, key_hd, key_game;
+    bool only_words = false;  // traducao/palavras: so as palavras; alfa 255 = fica o que estava embaixo
+};
+std::unordered_map<std::string, Words> g_words;
+std::atomic<bool> g_words_live{true};
 std::FILE *g_missing_file = nullptr;
 std::uint64_t g_found_psm[64] = {}, g_missing_psm[64] = {}, g_tex_only[64] = {};
 std::uint64_t g_ver = 1;                  // contador global de mudancas
@@ -59,10 +68,27 @@ std::uint64_t g_found = 0, g_missing = 0, g_ct32_logged = 0;
 void init() {
     if (g_init) return;
     g_init = true;
+    g_on = true;  // [Projeto N] os nomes tambem servem para reconhecer a interface (pn_hud)
+    std::error_code ec;
+    const char *words = std::getenv("AMATERASU_IMAGENS");
+    for (auto it = std::filesystem::directory_iterator(words && *words ? words : "traducao/imagens", ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        std::string stem = it->path().stem().string();
+        if (it->path().extension() == ".png" && stem.find('-') != std::string::npos) g_words[stem] = {it->path().string(), stem + "#pt", stem + "#pt", false};
+    }
+    ec.clear();
+    const char *overlay = std::getenv("AMATERASU_PALAVRAS");
+    for (auto it = std::filesystem::directory_iterator(overlay && *overlay ? overlay : "traducao/palavras", ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        std::string stem = it->path().stem().string();
+        if (it->path().extension() == ".png" && stem.find('-') != std::string::npos) g_words[stem] = {it->path().string(), stem + "#pt", stem + "#pt0", true};
+    }
+    ec.clear();
+    if (!g_words.empty()) {
+        g_on = true;
+        std::fprintf(stderr, "[pn-hd] imagens em portugues: %zu\n", g_words.size());
+    }
     const char *dir = std::getenv("PN_TEX_HD");
     if (!dir || !*dir) return;
     g_on = true;
-    std::error_code ec;
     for (auto it = std::filesystem::recursive_directory_iterator(dir, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
         if (!it->is_regular_file(ec)) continue;
         std::string ext = it->path().extension().string();
@@ -171,7 +197,7 @@ std::uint64_t texture_hash(std::uint64_t tex0, std::uint64_t texa, const Region 
     return XXH3_64bits_digest(&st);
 }
 
-std::uint64_t palette_hash(std::uint64_t tex0, std::uint64_t texa) {
+std::uint32_t read_palette(std::uint64_t tex0, std::uint64_t texa, std::uint32_t (&pal)[256]) {
     // paleta como o GS a tem no buffer de CLUT (carregado pelo CLD do TEX0, como no hardware),
     // na ordem dos indices: 256 cores (T8, a partir de CSA*16 com limite em 240) ou 16 cores (T4, em CSA*16)
     const std::uint32_t psm = static_cast<std::uint32_t>(tex0 >> 20) & 0x3Fu;
@@ -181,7 +207,6 @@ std::uint64_t palette_hash(std::uint64_t tex0, std::uint64_t texa) {
     const std::uint32_t n = palette_size(psm);
     const bool c16 = cpsm == PSMCT16 || cpsm == PSMCT16S;
     const std::uint32_t *clut = ps2::gs::pn_clut();
-    std::uint32_t pal[256];
     for (std::uint32_t i = 0; i < n; ++i) {
         std::uint32_t slot;
         if (csm) slot = (csa * 16u + i) & 511u;
@@ -190,6 +215,12 @@ std::uint64_t palette_hash(std::uint64_t tex0, std::uint64_t texa) {
         const std::uint32_t v = clut[slot];
         pal[i] = c16 ? expand16(v & 0xFFFFu, texa) : v;
     }
+    return n;
+}
+
+std::uint64_t palette_hash(std::uint64_t tex0, std::uint64_t texa) {
+    std::uint32_t pal[256];
+    const std::uint32_t n = read_palette(tex0, texa, pal);
     return XXH3_64bits(pal, n * 4);
 }
 
@@ -277,18 +308,49 @@ std::string name_for(std::uint64_t tex0, std::uint64_t texa, std::uint64_t clamp
 // ---------------- carregamento das texturas HD em segundo plano ----------------
 namespace {
 struct Request {
-    std::string name, path;
+    std::string name, path, words;                       // words: palavras a colocar por cima
     std::uint32_t tw, th, cap;
+    std::vector<std::uint32_t> raw;                      // sem arquivo: os texels do jogo (alfa na escala do PS2)
+    const std::vector<botoes::Icon> *icons = nullptr;   // botoes a redesenhar
+    std::string map;
 };
-std::mutex g_lmutex;
-std::condition_variable g_lcond;
-std::deque<Request> g_requests;
-std::deque<Loaded> g_ready;
+// Nunca destruidos: os carregadores seguem esperando neles quando o programa fecha (destruir aqui travava a saida).
+std::mutex &g_lmutex = *new std::mutex;
+std::condition_variable &g_lcond = *new std::condition_variable;
+std::deque<Request> &g_requests = *new std::deque<Request>;
+std::deque<Loaded> &g_ready = *new std::deque<Loaded>;
 bool g_worker_started = false;
+
+// textura do proprio jogo, ampliada com o mesmo filtro bilinear do PS2
+void enlarge(const Request &r, Loaded &out) {
+    const std::uint32_t k = std::max(r.cap, 1u);
+    out.w = r.tw * k;
+    out.h = r.th * k;
+    out.rgba.resize(static_cast<std::size_t>(out.w) * out.h);
+    const auto texel = [&](int x, int y) { return r.raw[static_cast<std::size_t>(std::clamp(y, 0, static_cast<int>(r.th) - 1)) * r.tw + static_cast<std::size_t>(std::clamp(x, 0, static_cast<int>(r.tw) - 1))]; };
+    for (std::uint32_t y = 0; y < out.h; ++y)
+        for (std::uint32_t x = 0; x < out.w; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(k) - 0.5f, v = (static_cast<float>(y) + 0.5f) / static_cast<float>(k) - 0.5f;
+            const int ix = static_cast<int>(std::floor(u)), iy = static_cast<int>(std::floor(v));
+            const float fx = u - static_cast<float>(ix), fy = v - static_cast<float>(iy);
+            const std::uint32_t c[4] = {texel(ix, iy), texel(ix + 1, iy), texel(ix, iy + 1), texel(ix + 1, iy + 1)};
+            std::uint32_t o = 0;
+            for (int s = 0; s < 32; s += 8) {
+                const auto f = [&](int i) { return static_cast<float>((c[i] >> s) & 0xFFu); };
+                const float top = f(0) + (f(1) - f(0)) * fx, bottom = f(2) + (f(3) - f(2)) * fx;
+                o |= static_cast<std::uint32_t>(top + (bottom - top) * fy + 0.5f) << s;
+            }
+            out.rgba[static_cast<std::size_t>(y) * out.w + x] = o;
+        }
+}
 
 Loaded decode(const Request &r) {
     Loaded out;
     out.name = r.name;
+    if (r.path.empty()) {
+        enlarge(r, out);
+        return out;
+    }
     int w = 0, h = 0, n = 0;
     unsigned char *px = stbi_load(r.path.c_str(), &w, &h, &n, 4);
     if (!px) {
@@ -334,6 +396,43 @@ Loaded decode(const Request &r) {
     return out;
 }
 
+// Coloca as palavras traduzidas por cima da imagem (media dos pontos da folha que caem em cada ponto)
+void put_words(const Request &r, Loaded &l) {
+    int w = 0, h = 0, n = 0;
+    unsigned char *px = stbi_load(r.words.c_str(), &w, &h, &n, 4);
+    if (!px) {
+        std::fprintf(stderr, "[pn-hd] nao consegui abrir %s\n", r.words.c_str());
+        return;
+    }
+    const std::uint32_t pw = static_cast<std::uint32_t>(w), ph = static_cast<std::uint32_t>(h);
+    for (std::uint32_t y = 0; y < l.h; ++y)
+        for (std::uint32_t x = 0; x < l.w; ++x) {
+            const std::uint32_t x0 = x * pw / l.w, x1 = std::max(x0 + 1, (x + 1) * pw / l.w), y0 = y * ph / l.h, y1 = std::max(y0 + 1, (y + 1) * ph / l.h);
+            std::uint32_t &dst = l.rgba[static_cast<std::size_t>(y) * l.w + x];
+            const std::uint32_t below = dst, below_a = below >> 24;
+            std::uint64_t c[3] = {0, 0, 0}, plain[3] = {0, 0, 0}, alpha = 0, changed = 0;
+            for (std::uint32_t j = y0; j < y1; ++j)
+                for (std::uint32_t i = x0; i < x1; ++i) {
+                    const unsigned char *p = px + (static_cast<std::size_t>(j) * pw + i) * 4;
+                    const bool keep = p[3] == 255;
+                    changed += !keep;
+                    const std::uint32_t a = keep ? below_a : p[3];
+                    for (int k = 0; k < 3; ++k) {
+                        const std::uint32_t v = keep ? (below >> (8 * k)) & 0xFFu : p[k];
+                        c[k] += static_cast<std::uint64_t>(v) * a;
+                        plain[k] += v;
+                    }
+                    alpha += a;
+                }
+            if (!changed) continue;
+            const std::uint64_t count = static_cast<std::uint64_t>(x1 - x0) * (y1 - y0);
+            std::uint32_t out = static_cast<std::uint32_t>((alpha + count / 2) / count) << 24;
+            for (int k = 0; k < 3; ++k) out |= static_cast<std::uint32_t>(alpha ? (c[k] + alpha / 2) / alpha : plain[k] / count) << (8 * k);
+            dst = out;
+        }
+    stbi_image_free(px);
+}
+
 void worker() {
     for (;;) {
         Request r;
@@ -344,6 +443,8 @@ void worker() {
             g_requests.pop_front();
         }
         Loaded l = decode(r);
+        if (!r.words.empty() && l.w) put_words(r, l);
+        if (r.icons && l.w) botoes::paint(l.rgba, l.w, l.h, r.tw, r.th, *r.icons, r.map);
         std::lock_guard<std::mutex> lock(g_lmutex);
         g_ready.push_back(std::move(l));
     }
@@ -397,10 +498,11 @@ const std::string *cached_name(std::uint64_t tex0, std::uint64_t texa, std::uint
         const auto t0 = std::chrono::steady_clock::now();
         const std::string fresh = name_for(tex0, texa, clamp);
         g_hash_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
-        if (fresh != c.name && !g_pack.count(fresh)) ++c.changes;
-        else if (g_pack.count(fresh)) c.changes = 0;
+        const bool known = g_pack.count(fresh) || g_words.count(fresh);
+        if (fresh != c.name && !known) ++c.changes;
+        else if (known) c.changes = 0;
         c.name = fresh;
-        c.found = g_pack.count(c.name) != 0;
+        c.found = known;
         if (g_seen_names.insert(c.name).second) {
             if (c.found) ++g_found, ++g_found_psm[psm];
             else {
@@ -431,18 +533,96 @@ const std::string *cached_name(std::uint64_t tex0, std::uint64_t texa, std::uint
     return &c.name;
 }
 
-bool in_pack(const std::string &name) { return g_pack.count(name) != 0; }
+void set_words(bool on) { g_words_live.store(on); }
+bool words_live() { return g_words_live.load(std::memory_order_relaxed); }
 
-void request(const std::string &name, std::uint32_t tw, std::uint32_t th, std::uint32_t cap) {
-    const auto it = g_pack.find(name);
-    if (it == g_pack.end()) return;
+const std::string *replacement(const std::string &name) {
+    if (words_live())
+        if (const auto it = g_words.find(name); it != g_words.end())
+            return it->second.only_words && live() && g_pack.count(name) ? &it->second.key_hd : &it->second.key_game;
+    if (live())
+        if (const auto it = g_pack.find(name); it != g_pack.end()) return &it->first;
+    return nullptr;
+}
+
+std::string &g_buttons = *new std::string;  // so a thread de desenho usa; muda por g_buttons_next
+std::mutex &g_buttons_lock = *new std::mutex;
+std::string &g_buttons_next = *new std::string;
+std::atomic<unsigned> g_buttons_version{0};
+struct ButtonKey {
+    std::string base, map;
+    const std::vector<botoes::Icon> *icons;
+};
+std::unordered_map<std::string, ButtonKey> &g_button_keys = *new std::unordered_map<std::string, ButtonKey>;
+
+void set_buttons(const std::string &map) {
+    std::lock_guard<std::mutex> lock(g_buttons_lock);
+    if (map == g_buttons_next) return;
+    g_buttons_next = map;
+    ++g_buttons_version;
+}
+unsigned buttons_version() { return g_buttons_version.load(std::memory_order_relaxed); }
+
+bool has_images() {
+    init();
+    return !g_pack.empty() || !g_words.empty();
+}
+
+const std::string *with_buttons(const std::string &name, const std::string *base) {
+    static unsigned seen = 0;
+    if (const unsigned v = buttons_version(); v != seen) {
+        std::lock_guard<std::mutex> lock(g_buttons_lock);
+        seen = v;
+        g_buttons = g_buttons_next;
+    }
+    if (g_buttons.empty() || name.find("-r") != std::string::npos) return base;
+    const std::vector<botoes::Icon> *icons = botoes::find(name);
+    if (!icons) return base;
+    const std::string key = (base ? *base : name + "#jogo") + "#b" + g_buttons;
+    const auto it = g_button_keys.try_emplace(key, ButtonKey{base ? *base : std::string(), g_buttons, icons}).first;
+    return &it->first;
+}
+
+void request(const std::string &name, std::uint32_t tw, std::uint32_t th, std::uint32_t cap, std::uint64_t tex0, std::uint64_t texa) {
+    Request r{name, {}, {}, tw, th, cap, {}, nullptr, {}};
+    std::string source = name;
+    if (const auto it = g_button_keys.find(name); it != g_button_keys.end()) {
+        r.icons = it->second.icons;
+        r.map = it->second.map;
+        source = it->second.base;
+    }
+    if (const std::size_t at = source.find("#pt"); at != std::string::npos) {
+        const std::string original = source.substr(0, at);
+        const auto it = g_words.find(original);
+        if (it == g_words.end()) return;
+        if (it->second.only_words) {
+            r.words = it->second.path;
+            source = source.back() == '0' ? std::string() : original;
+        } else {
+            r.path = it->second.path;
+        }
+    }
+    if (!r.path.empty()) {
+        // imagem inteira ja escolhida
+    } else if (source.empty()) {  // a textura do proprio jogo, lida agora da memoria do GS
+        const std::uint32_t psm = static_cast<std::uint32_t>(tex0 >> 20) & 0x3Fu, tbp = static_cast<std::uint32_t>(tex0) & 0x3FFFu, tbw = static_cast<std::uint32_t>(tex0 >> 14) & 0x3Fu;
+        if (!has_palette(psm)) return;
+        std::uint32_t pal[256] = {};
+        read_palette(tex0, texa, pal);
+        r.raw.resize(static_cast<std::size_t>(tw) * th);
+        for (std::uint32_t y = 0; y < th; ++y)
+            for (std::uint32_t x = 0; x < tw; ++x) r.raw[static_cast<std::size_t>(y) * tw + x] = pal[ps2::gs::read_pixel(psm, tbp, tbw, x, y) & 0xFFu];
+    } else {
+        if (const auto it = g_pack.find(source); it != g_pack.end()) r.path = it->second;
+        if (r.path.empty()) return;
+    }
     std::lock_guard<std::mutex> lock(g_lmutex);
     if (!g_worker_started) {
         g_worker_started = true;
         std::thread(worker).detach();
         std::thread(worker).detach();  // dois decodificadores de PNG
     }
-    g_requests.push_back({name, it->second, tw, th, cap});
+    g_requests.push_back(std::move(r));
     g_lcond.notify_one();
 }
 

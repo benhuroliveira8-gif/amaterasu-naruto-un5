@@ -1,4 +1,5 @@
-#include "pn_texhash.hpp"  // [Projeto N] texturas HD (pacotes do PCSX2)
+#include "pn_texhash.hpp"
+#include "pn_hud.hpp"  // [Projeto N] texturas HD (pacotes do PCSX2)
 #include "gs.hpp"
 
 #include "gif.hpp"
@@ -831,9 +832,14 @@ void kick(bool draw) {
     const int needed = prim == 0 ? 1 : (prim == 1 || prim == 2 || prim == 6) ? 2 : prim == 7 ? 1 : 3;
     if (s.count < needed) return;
     if (draw) {
-        if (cpu_raster()) raster::draw(s, s.queue, needed);
+        const Vertex *shape = s.queue;
 #ifdef PS2_GPU
-        if (gpu_on()) gpu::draw(s, s.queue, needed);
+        Vertex narrow[3];  // [Projeto N] interface sem esticar em 16:9
+        if (hud::enabled()) shape = hud::adjust(s, s.queue, needed, narrow);
+#endif
+        if (cpu_raster()) raster::draw(s, shape, needed);
+#ifdef PS2_GPU
+        if (gpu_on()) gpu::draw(s, shape, needed);
 #endif
         capture::prim(s, needed);
         ++g_primitives;
@@ -1569,6 +1575,10 @@ void render_state(ps2::state::Stream &s) {
             scale = 1;
         }
         gpu::write_state(vram, scale, clut);
+        if (pn_hd::mirror()) {  // [Projeto N] toda a memoria mudou: refaz os nomes das texturas
+            pn_hd::all_changed();
+            pn_hd::clut_changed();
+        }
     }
 #endif
 }

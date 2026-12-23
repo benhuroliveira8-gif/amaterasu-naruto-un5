@@ -240,6 +240,7 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage();
     std::string elf_path = argv[1], entries_path, out, probes_path, modules_dir, overlays_dir, templates_dir;
     std::vector<std::string> program_paths;
+    std::map<std::uint32_t, int> text_hooks;
     bool stats = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -250,6 +251,10 @@ int main(int argc, char **argv) {
         else if (arg == "--modules" && i + 1 < argc) modules_dir = argv[++i];
         else if (arg == "--overlays" && i + 1 < argc) overlays_dir = argv[++i];
         else if (arg == "--templates" && i + 1 < argc) templates_dir = argv[++i];
+        else if (arg == "--text-hook" && i + 1 < argc) {
+            const std::string v = argv[++i];  // endereco:registrador, em hexadecimal e decimal
+            text_hooks[static_cast<std::uint32_t>(std::stoul(v, nullptr, 16))] = std::stoi(v.substr(v.find(':') + 1));
+        }
         else if (arg == "--program" && i + 1 < argc) program_paths.push_back(argv[++i]);
         else return usage();
     }
@@ -461,6 +466,7 @@ int main(int argc, char **argv) {
         if (!out.empty()) {
             CodegenOptions options;
             options.output = out;
+            options.text_hooks = text_hooks;
             if (!probes_path.empty())
                 for (std::uint32_t a : read_entries(probes_path).main) options.probes.insert(a);
             generate(translations, options);

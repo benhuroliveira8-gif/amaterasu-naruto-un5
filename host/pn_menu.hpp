@@ -19,16 +19,30 @@ constexpr int kPadRT = 101;  // gatilho direito (R2)
 // Acoes: 0..15 = botoes do PS2 na ordem dos bits do controle (Select, L3, R3, Start, Cima, Direita, Baixo,
 // Esquerda, L2, R2, L1, R1, Triangulo, Bola, Cruz, Quadrado); 16..19 = analogico esquerdo (esq, dir, cima, baixo);
 // 20..23 = analogico direito (esq, dir, cima, baixo).
-constexpr int kActions = 24;
+constexpr int kActions = 27;
 constexpr int kPadActions = 16;
+// atalhos do port (nao vao para o jogo)
+constexpr int kFast = 24, kSaveState = 25, kLoadState = 26;
+constexpr int kSlots = 5;
 
 struct Config {
     // Graficos
     int scale = 3;          // resolucao interna 1..5 (vale ao reiniciar; 3x = 1080p, 4x = 1440p, 5x = 4K)
     bool hd = true;         // texturas HD do pacote (se o pacote existir)
     bool widescreen = true;
+    bool ptbr = false;      // textos em portugues, se houver traducao/pt-br.txt
     bool hz60 = true;       // vale ao reiniciar
-    bool edge_aa = true;
+    int edge_aa = 2;        // suavizacao de bordas: 0 = desligada, 1 = rapida, 2 = SMAA
+    int crt = 0;            // filtro de TV antiga: 0 = desligado, 1 = linhas, 2 = tubo
+    bool sharp_shadows = true;   // sombra dos personagens com todas as amostras (so faz diferenca acima de 1x)
+    bool hud_ratio = true;       // interface na proporcao certa em 16:9
+    int buttons = 0;             // botoes na tela: 0 = conforme o controle, 1 = PlayStation, 2 = Xbox
+    int language = 0;       // menu: 0 = o do Windows, 1 = portugues, 2 = ingles
+    int fast_speed = 3;     // avanco rapido: 2x a 5x
+    bool fast_toggle = false;
+    int slot = 1;           // espaco de "salvar em qualquer ponto"
+    bool backup = true;     // copia automatica do memory card
+    bool fine_downscale = true;  // reduz a imagem interna usando todos os pontos
     bool show_fps = false;
     // Tela
     int display_mode = 1;   // 0 = janela, 1 = tela cheia (sem bordas), 2 = tela cheia exclusiva
@@ -42,7 +56,7 @@ struct Config {
     std::string audio_device;  // vazio = padrao do sistema
     // Controles
     int key[kActions];
-    int pad[kPadActions];
+    int pad[kActions];
     bool vibration = true;
     int deadzone = 10;  // %
     // Jogo
@@ -55,6 +69,7 @@ struct Config {
 };
 
 Config &cfg();
+bool in_english();  // idioma do menu e dos avisos
 void load();
 void save();
 
@@ -96,6 +111,8 @@ void keyboard_sticks(const Uint8 *keys, std::uint8_t &lx, std::uint8_t &ly, std:
 std::uint16_t pad_buttons(SDL_GameController *pad, std::uint8_t &l2, std::uint8_t &r2);
 std::uint8_t pad_axis(SDL_GameController *pad, SDL_GameControllerAxis a);
 bool vibration();
+void poll_hotkeys(SDL_GameController *first, SDL_GameController *second);
+int fast_speed();         // 1 = normal
 // botoes do PS2 ligados a uma tecla / botao do controle (para nao perder toques mais curtos que um quadro)
 std::uint16_t key_bits(int scancode);
 std::uint16_t pad_bits(int button);

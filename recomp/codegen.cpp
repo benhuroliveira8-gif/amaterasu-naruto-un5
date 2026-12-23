@@ -218,6 +218,7 @@ private:
             if (labelled) {
                 flush();
                 out_ << label(a) << ":\n";
+                if (const auto hook = options_.text_hooks.find(a); hook != options_.text_hooks.end()) line(std::format("text_hook(c, {});", hook->second));
             }
             if (options_.probes.count(a)) line(std::format("probe(c, {});", pc(a)));
             const Insn i = at(a);

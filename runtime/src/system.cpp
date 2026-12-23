@@ -16,6 +16,7 @@
 #include "ps2/memory.hpp"
 #include "ps2/state.hpp"
 #include "ps2/state_request.hpp"
+#include "pn_estado.hpp"
 #include "ps2/system.hpp"
 #include "ps2/video.hpp"
 
@@ -397,6 +398,11 @@ bool save_state(const std::string &path) {
     try {
         state::Writer w;
         machine_state(w);
+        if (pn_estado::is_save(path)) {  // [Projeto N] salvar em qualquer ponto
+            if (!pn_estado::write(path, w.out, iop::sio2::card_print())) throw std::runtime_error("cannot write " + path);
+            std::fprintf(stderr, "[state] saved frame %llu to %s\n", static_cast<unsigned long long>(g_frames), path.c_str());
+            return true;
+        }
         std::ofstream out(path, std::ios::binary);
         out.write(reinterpret_cast<const char *>(w.out.data()), static_cast<std::streamsize>(w.out.size()));
         if (!out) throw std::runtime_error("cannot write " + path);
@@ -421,7 +427,31 @@ bool load_state(const std::uint8_t *data, std::size_t size) {
     }
 }
 
+bool g_state_intact = false;  // [Projeto N] a leitura falhou antes de mexer no jogo
+
+void reload_memory_card() { iop::sio2::reload_card(); }
+
 bool load_state(const std::string &path) {
+    g_state_intact = false;
+    if (pn_estado::is_save(path)) {  // [Projeto N]
+        std::vector<std::uint8_t> raw;
+        std::uint64_t card = 0;
+        std::string why;
+        if (!pn_estado::read(path, raw, card, why)) {
+            std::fprintf(stderr, "[state] %s: %s\n", path.c_str(), why.c_str());
+            g_state_intact = true;
+            return false;
+        }
+        // guarda o ponto atual, para o "desfazer" do menu
+        const std::size_t slash = path.find_last_of("/\\");
+        const std::string undo = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "desfazer.sav";
+        if (undo != path && g_frames > 0) save_state(undo);
+        const bool pal = g_options.pal;
+        if (!load_state(raw.data(), raw.size())) return false;
+        g_options.pal = pal;  // o ritmo e o do menu, nao o de quando salvou
+        if (card != iop::sio2::card_print()) iop::sio2::card_swapped();
+        return true;
+    }
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         std::fprintf(stderr, "[state] cannot open %s\n", path.c_str());
@@ -565,7 +595,7 @@ int run() {
             g_state_operation.store(0, std::memory_order_release);
             if (complete) complete(loading, success);
             // A malformed state may have partially replaced machine memory.
-            if (loading && !success) halt("Quick load failed. Reload the player to continue safely.");
+            if (loading && !success && !g_state_intact) halt("Quick load failed. Reload the player to continue safely.");
             if (g_halted) break;
         }
         if (g_state_request) {

@@ -1,5 +1,6 @@
 // A janela do Montador: Dear ImGui sobre o SDL_Renderer, com a mesma cara do menu do jogo.
 #include "montador.hpp"
+#include "idioma.hpp"
 #include "../host/versao.hpp"
 
 #include <SDL.h>
@@ -129,7 +130,7 @@ void set_pack(const std::string &path) {
         g_pack = path;
         g_pack_error.clear();
     } else {
-        g_pack_error = "Essa pasta não tem texturas no formato do PCSX2. Se o pacote estiver em .zip ou .7z, extraia antes.";
+        g_pack_error = T("Essa pasta não tem texturas no formato do PCSX2. Se o pacote estiver em .zip ou .7z, extraia antes.", "That folder has no textures in the PCSX2 format. If the pack is a .zip or .7z file, extract it first.");
     }
 }
 
@@ -138,7 +139,7 @@ void choose_iso() {
     OPENFILENAMEA dialog{};
     dialog.lStructSize = sizeof dialog;
     dialog.hwndOwner = owner();
-    dialog.lpstrFilter = "Imagem do disco (*.iso)\0*.iso\0Todos os arquivos\0*.*\0";
+    dialog.lpstrFilter = english() ? "Disc image (*.iso)\0*.iso\0All files\0*.*\0" : "Imagem do disco (*.iso)\0*.iso\0Todos os arquivos\0*.*\0";
     dialog.lpstrFile = path;
     dialog.nMaxFile = sizeof path;
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
@@ -148,7 +149,7 @@ void choose_iso() {
 void choose_pack() {
     BROWSEINFOW browse{};
     browse.hwndOwner = owner();
-    browse.lpszTitle = L"Escolha a pasta do pacote de texturas HD (j\u00e1 extra\u00edda)";
+    browse.lpszTitle = english() ? L"Choose the folder of the HD texture pack (already extracted)" : L"Escolha a pasta do pacote de texturas HD (j\u00e1 extra\u00edda)";
     browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON;
     char path[MAX_PATH] = "";
     if (LPITEMIDLIST item = SHBrowseForFolderW(&browse)) {
@@ -243,108 +244,108 @@ bool chooser(const char *title, const char *id, const std::string &value, const 
     ImGui::Dummy(ImVec2(width, ImGui::GetFrameHeight()));
     ImGui::SameLine();
     ImGui::PushID(id);
-    const bool pressed = ImGui::Button("Escolher...", ImVec2(button, 0));
+    const bool pressed = ImGui::Button(T("Escolher...", "Choose..."), ImVec2(button, 0));
     ImGui::PopID();
     return pressed;
 }
 
 void page_setup() {
-    colored(kGray, "Monta o jogo para PC a partir do seu próprio disco. Só precisa fazer uma vez.");
+    colored(kGray, T("Monta o jogo para PC a partir do seu próprio disco. Só precisa fazer uma vez.", "Builds the PC game from your own disc. You only need to do this once."));
     ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.4f));
-    if (chooser("ISO do seu disco", "iso", g_iso, "Versão europeia, SLES-55605")) choose_iso();
-    if (g_iso_ok) colored(kGreen, "Disco certo.");
+    if (chooser(T("ISO do seu disco", "ISO of your disc"), "iso", g_iso, T("Versão europeia, SLES-55605", "European version, SLES-55605"))) choose_iso();
+    if (g_iso_ok) colored(kGreen, T("Disco certo.", "Correct disc."));
     else if (!g_iso_error.empty()) colored(kRed, g_iso_error);
-    else colored(kGray, "Dá para arrastar o arquivo .iso para esta janela.");
+    else colored(kGray, T("Dá para arrastar o arquivo .iso para esta janela.", "You can also drag the .iso file into this window."));
     ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.4f));
-    if (chooser("Texturas HD (opcional)", "pack", g_pack, "Pasta do pacote, já extraída")) choose_pack();
+    if (chooser(T("Texturas HD (opcional)", "HD textures (optional)"), "pack", g_pack, T("Pasta do pacote, já extraída", "Folder of the extracted pack"))) choose_pack();
     if (!g_pack_error.empty()) colored(kRed, g_pack_error);
-    else if (!g_pack.empty()) colored(kGreen, "Pacote encontrado. O jogo já vai abrir em HD.");
+    else if (!g_pack.empty()) colored(kGreen, T("Pacote encontrado. O jogo já vai abrir em HD.", "Pack found. The game will start in HD."));
     else {
-        colored(kGray, "Pacote recomendado, feito pelo yamijpg (cerca de 4 GB):");
+        colored(kGray, T("Pacote recomendado, feito pelo yamijpg (cerca de 4 GB):", "Recommended pack, made by yamijpg (about 4 GB):"));
         ImGui::SameLine();
-        if (ImGui::TextLink("abrir a página dele")) ShellExecuteW(owner(), L"open", kPackPage, nullptr, nullptr, SW_SHOWNORMAL);
+        if (ImGui::TextLink(T("abrir a página dele", "open its page"))) ShellExecuteW(owner(), L"open", kPackPage, nullptr, nullptr, SW_SHOWNORMAL);
     }
     to_bottom();
     ImGui::BeginDisabled(!g_iso_ok);
-    if (main_button("Montar o jogo")) start_build();
+    if (main_button(T("Montar o jogo", "Build the game"))) start_build();
     ImGui::EndDisabled();
     std::error_code ec;
     if (game_ready()) {
         ImGui::SameLine();
-        if (ImGui::Button("Jogar (já montado)", ImVec2(0, ImGui::GetFrameHeight() * 1.35f))) play();
+        if (ImGui::Button(T("Jogar (já montado)", "Play (already built)"), ImVec2(0, ImGui::GetFrameHeight() * 1.35f))) play();
     }
 }
 
 void page_building() {
-    const char *names[] = {"Lendo o seu disco", "Traduzindo o jogo", "Compilando", "Juntando tudo"};
+    const char *names[] = {T("Lendo o seu disco", "Reading your disc"), T("Traduzindo o jogo", "Translating the game code"), T("Compilando", "Compiling"), T("Juntando tudo", "Putting it together")};
     const int step = std::clamp(g_progress.step.load(), 1, 4);
     const std::size_t total = g_progress.total, done = g_progress.done;
     for (int i = 1; i <= 4; ++i) {
-        const std::string line = std::string(i < step ? "Pronto:  " : i == step ? "Agora:  " : "Depois:  ") + names[i - 1];
+        const std::string line = std::string(i < step ? T("Pronto:  ", "Done:  ") : i == step ? T("Agora:  ", "Now:  ") : T("Depois:  ", "Next:  ")) + names[i - 1];
         colored(i < step ? kGreen : i == step ? kOrange : kGray, line);
     }
     ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.6f));
     const float part = progress_part();
     const std::string percent = std::to_string(static_cast<int>(part * 100)) + "%";
     ImGui::ProgressBar(part, ImVec2(-FLT_MIN, ImGui::GetFrameHeight() * 1.2f), percent.c_str());
-    std::string note = "Calculando o tempo...";
-    if (step == 4) note = "Falta menos de um minuto.";
-    else if (step == 3 && g_progress.minutes > 0) note = "Faltam cerca de " + std::to_string(g_progress.minutes) + " min  (" + std::to_string(done) + " de " + std::to_string(total) + " partes)";
+    std::string note = T("Calculando o tempo...", "Estimating the time...");
+    if (step == 4) note = T("Falta menos de um minuto.", "Less than a minute left.");
+    else if (step == 3 && g_progress.minutes > 0) note = T("Faltam cerca de ", "About ") + std::to_string(g_progress.minutes) + T(" min  (", " min left  (") + std::to_string(done) + T(" de ", " of ") + std::to_string(total) + T(" partes)", " parts)");
     colored(ImGui::GetStyleColorVec4(ImGuiCol_Text), note);
-    colored(kGray, "Pode usar o computador enquanto isso. Se você parar ou fechar, a montagem continua depois de onde parou.");
+    colored(kGray, T("Pode usar o computador enquanto isso. Se você parar ou fechar, a montagem continua depois de onde parou.", "You can keep using the computer. If you stop or close this window, the build resumes later from where it stopped."));
     to_bottom();
     ImGui::BeginDisabled(g_cancel);
-    if (ImGui::Button(g_cancel ? "Parando..." : "Parar", ImVec2(ImGui::GetFontSize() * 7, ImGui::GetFrameHeight() * 1.35f))) g_ask_stop = true;
+    if (ImGui::Button(g_cancel ? T("Parando...", "Stopping...") : T("Parar", "Stop"), ImVec2(ImGui::GetFontSize() * 7, ImGui::GetFrameHeight() * 1.35f))) g_ask_stop = true;
     ImGui::EndDisabled();
 }
 
 void page_done() {
     ImGui::PushFont(g_bold, ImGui::GetStyle().FontSizeBase * 1.3f);
-    colored(kGreen, "O jogo está pronto!");
+    colored(kGreen, T("O jogo está pronto!", "The game is ready!"));
     ImGui::PopFont();
     ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.4f));
     ImGui::PushTextWrapPos(0);
-    ImGui::TextUnformatted("Da próxima vez, o Amaterasu.exe já abre o jogo direto.");
-    ImGui::TextUnformatted(g_pack.empty() ? "Não apague a ISO: o jogo lê os dados dela." : "Não apague a ISO nem a pasta de texturas: o jogo lê os dados delas.");
-    ImGui::TextUnformatted("No jogo, F1 abre as configurações: resolução, tela, som e controles.");
+    ImGui::TextUnformatted(T("Da próxima vez, o Amaterasu.exe já abre o jogo direto.", "From now on, Amaterasu.exe opens the game directly."));
+    ImGui::TextUnformatted(g_pack.empty() ? T("Não apague a ISO: o jogo lê os dados dela.", "Do not delete the ISO: the game reads its data from it.") : T("Não apague a ISO nem a pasta de texturas: o jogo lê os dados delas.", "Do not delete the ISO or the texture folder: the game reads its data from them."));
+    ImGui::TextUnformatted(T("No jogo, F1 abre as configurações: resolução, tela, som e controles.", "In the game, F1 opens the settings: resolution, display, sound and controls."));
     ImGui::PopTextWrapPos();
     to_bottom();
-    if (main_button("Jogar agora")) play();
+    if (main_button(T("Jogar agora", "Play now"))) play();
     ImGui::SameLine();
-    if (ImGui::Button("Fechar", ImVec2(ImGui::GetFontSize() * 6, ImGui::GetFrameHeight() * 1.35f))) g_quit = true;
+    if (ImGui::Button(T("Fechar", "Close"), ImVec2(ImGui::GetFontSize() * 6, ImGui::GetFrameHeight() * 1.35f))) g_quit = true;
 }
 
 void page_error() {
     ImGui::PushFont(g_bold, ImGui::GetStyle().FontSizeBase * 1.3f);
-    colored(kRed, "Não deu certo");
+    colored(kRed, T("Não deu certo", "Something went wrong"));
     ImGui::PopFont();
     ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.4f));
     colored(ImGui::GetStyleColorVec4(ImGuiCol_Text), g_failure);
     to_bottom();
-    if (main_button("Voltar")) g_page = Page::setup;
+    if (main_button(T("Voltar", "Back"))) g_page = Page::setup;
     std::error_code ec;
     if (std::filesystem::exists("logs/montagem.log", ec)) {
         ImGui::SameLine();
-        if (ImGui::Button("Ver os detalhes", ImVec2(0, ImGui::GetFrameHeight() * 1.35f))) ShellExecuteA(owner(), "open", "logs\\montagem.log", nullptr, nullptr, SW_SHOWNORMAL);
+        if (ImGui::Button(T("Ver os detalhes", "See the details"), ImVec2(0, ImGui::GetFrameHeight() * 1.35f))) ShellExecuteA(owner(), "open", "logs\\montagem.log", nullptr, nullptr, SW_SHOWNORMAL);
     }
 }
 
 void stop_popup() {
     if (g_ask_stop) {
-        ImGui::OpenPopup("Parar a montagem?");
+        ImGui::OpenPopup(T("Parar a montagem?", "Stop the build?"));
         g_ask_stop = false;
     }
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    if (!ImGui::BeginPopupModal("Parar a montagem?", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) return;
-    ImGui::TextUnformatted("O que já foi feito fica guardado para depois.");
+    if (!ImGui::BeginPopupModal(T("Parar a montagem?", "Stop the build?"), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) return;
+    ImGui::TextUnformatted(T("O que já foi feito fica guardado para depois.", "What is already done is kept for later."));
     ImGui::Spacing();
     if (g_page != Page::building) ImGui::CloseCurrentPopup();
-    if (ImGui::Button("Parar", ImVec2(ImGui::GetFontSize() * 6, 0))) {
+    if (ImGui::Button(T("Parar", "Stop"), ImVec2(ImGui::GetFontSize() * 6, 0))) {
         cancel_build();
         ImGui::CloseCurrentPopup();
     }
     ImGui::SameLine();
-    if (ImGui::Button("Continuar montando")) {
+    if (ImGui::Button(T("Continuar montando", "Keep building"))) {
         g_close_after = false;
         ImGui::CloseCurrentPopup();
     }
@@ -363,7 +364,7 @@ void frame() {
     ImGui::SameLine();
     ImGui::TextUnformatted("NARUTO UN5");
     ImGui::PopFont();
-    const char *version = "versão " AMATERASU_VERSAO;
+    const char *version = T("versão " AMATERASU_VERSAO, "version " AMATERASU_VERSAO);
     ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - ImGui::CalcTextSize(version).x);
     colored(kGray, version);
     ImGui::Separator();

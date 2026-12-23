@@ -2,6 +2,7 @@
 // Le a ISO, traduz o codigo do jogo para C++ e compila com o compilador portatil que vem junto.
 // Nada do jogo acompanha este programa.
 #include "montador.hpp"
+#include "idioma.hpp"
 #include "../host/versao.hpp"
 
 #include <windows.h>
@@ -74,20 +75,20 @@ void write_file(const fs::path &path, const Bytes &data) {
     std::ofstream out(path, std::ios::binary);
     out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
     out.close();
-    if (!out) fail("Não consegui gravar " + path.string() + ". O disco está cheio ou a pasta é protegida?");
+    if (!out) fail(T("Não consegui gravar ", "Could not write ") + path.string() + T(". O disco está cheio ou a pasta é protegida?", ". Is the disk full or the folder protected?"));
 }
 
 std::string sha256(const Bytes &data) {
     BCRYPT_ALG_HANDLE alg = nullptr;
     UCHAR digest[32] = {};
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) fail("SHA-256 indisponível neste Windows.");
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) fail(T("SHA-256 indisponível neste Windows.", "SHA-256 is not available on this Windows."));
     BCRYPT_HASH_HANDLE hash = nullptr;
     const bool ok = BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0 &&
                     BCryptHashData(hash, const_cast<PUCHAR>(data.data()), static_cast<ULONG>(data.size()), 0) == 0 &&
                     BCryptFinishHash(hash, digest, 32, 0) == 0;
     if (hash) BCryptDestroyHash(hash);
     BCryptCloseAlgorithmProvider(alg, 0);
-    if (!ok) fail("Falha ao calcular o SHA-256.");
+    if (!ok) fail(T("Falha ao calcular o SHA-256.", "Failed to compute the SHA-256."));
     std::string text;
     char part[3];
     for (UCHAR b : digest) { std::snprintf(part, sizeof part, "%02x", b); text += part; }
@@ -107,12 +108,12 @@ std::uint32_t crc32(const Bytes &data) {
 class Iso {
 public:
     explicit Iso(const std::string &path) : in_(path, std::ios::binary) {
-        if (!in_) fail("Não consegui abrir a imagem do disco:\n" + show(path));
+        if (!in_) fail(T("Não consegui abrir a imagem do disco:\n", "Could not open the disc image:\n") + show(path));
         in_.seekg(0, std::ios::end);
         size_ = static_cast<std::uint64_t>(in_.tellg());
         const Bytes pvd = at(16 * 2048ull, 2048);
         if (std::memcmp(pvd.data(), "\x01" "CD001", 6) != 0)
-            fail("Este arquivo não é uma imagem ISO de disco.\nSe for .chd, .cso, .zip ou .7z, converta ou extraia para .iso primeiro.");
+            fail(T("Este arquivo não é uma imagem ISO de disco.\nSe for .chd, .cso, .zip ou .7z, converta ou extraia para .iso primeiro.", "This file is not an ISO disc image.\nIf it is a .chd, .cso, .zip or .7z file, convert or extract it to .iso first."));
         root_ = le(pvd, 158);
         root_size_ = le(pvd, 166);
     }
@@ -122,7 +123,7 @@ public:
         std::stringstream parts(path);
         std::string part;
         while (std::getline(parts, part, '/'))
-            if (!find(sector, size, part)) fail("O disco não tem o arquivo " + path + ".\nO Amaterasu só funciona com a versão europeia, SLES-55605.");
+            if (!find(sector, size, part)) fail(T("O disco não tem o arquivo ", "The disc does not have the file ") + path + T(".\nO Amaterasu só funciona com a versão europeia, SLES-55605.", ".\nAmaterasu only works with the European version, SLES-55605."));
         return at(sector * 2048ull, size);
     }
 
@@ -130,12 +131,12 @@ private:
     static std::uint32_t le(const Bytes &d, std::size_t i) { return d[i] | d[i + 1] << 8 | d[i + 2] << 16 | static_cast<std::uint32_t>(d[i + 3]) << 24; }
 
     Bytes at(std::uint64_t offset, std::uint32_t size) {
-        if (size > (64u << 20) || offset + size > size_) fail("A imagem do disco está incompleta ou corrompida.");
+        if (size > (64u << 20) || offset + size > size_) fail(T("A imagem do disco está incompleta ou corrompida.", "The disc image is incomplete or corrupted."));
         Bytes data(size);
         in_.clear();
         in_.seekg(static_cast<std::streamoff>(offset));
         in_.read(reinterpret_cast<char *>(data.data()), size);
-        if (!in_) fail("Erro ao ler a imagem do disco.");
+        if (!in_) fail(T("Erro ao ler a imagem do disco.", "Error reading the disc image."));
         return data;
     }
 
@@ -144,7 +145,7 @@ private:
         for (std::size_t p = 0; p < dir.size();) {
             const std::size_t length = dir[p];
             if (!length) { p = (p / 2048 + 1) * 2048; continue; }
-            if (length < 34 || p + length > dir.size() || 33u + dir[p + 32] > length) fail("A imagem do disco está corrompida.");
+            if (length < 34 || p + length > dir.size() || 33u + dir[p + 32] > length) fail(T("A imagem do disco está corrompida.", "The disc image is corrupted."));
             std::string name(reinterpret_cast<const char *>(&dir[p + 33]), dir[p + 32]);
             name = name.substr(0, name.find(';'));
             if (_stricmp(name.c_str(), wanted.c_str()) == 0) {
@@ -166,7 +167,7 @@ private:
 DWORD run(std::string command, const fs::path &log) {
     SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
     HANDLE out = CreateFileA(log.string().c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS, 0, nullptr);
-    if (out == INVALID_HANDLE_VALUE) fail("Não consegui gravar em " + log.string());
+    if (out == INVALID_HANDLE_VALUE) fail(T("Não consegui gravar em ", "Could not write to ") + log.string());
     // cada processo herda so o proprio arquivo de saida, nao os dos vizinhos
     SIZE_T size = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
@@ -185,7 +186,7 @@ DWORD run(std::string command, const fs::path &log) {
     const DWORD error = GetLastError();
     DeleteProcThreadAttributeList(start.lpAttributeList);
     CloseHandle(out);
-    if (!ok) fail("Não consegui iniciar: " + command.substr(0, 80) + "\n(erro " + std::to_string(error) + "). O antivírus pode ter bloqueado; confira se a pasta foi extraída inteira.");
+    if (!ok) fail(T("Não consegui iniciar: ", "Could not start: ") + command.substr(0, 80) + T("\n(erro ", "\n(error ") + std::to_string(error) + T("). O antivírus pode ter bloqueado; confira se a pasta foi extraída inteira.", "). The antivirus may have blocked it; also check that the whole folder was extracted."));
     AssignProcessToJobObject(g_job, info.hProcess);
     if (g_cancel) TerminateProcess(info.hProcess, 1);
     ResumeThread(info.hThread);
@@ -203,14 +204,14 @@ void run_step(const std::string &command, const std::string &what) {
     if (run(command, log) == 0) return;
     std::error_code ec;
     fs::copy_file(log, kLog, fs::copy_options::overwrite_existing, ec);
-    fail(what + " falhou. Os detalhes estão em logs\\montagem.log.");
+    fail(what + T(" falhou. Os detalhes estão em logs\\montagem.log.", " failed. The details are in logs\\montagem.log."));
 }
 
 // ---------------------------------------------------------------- etapas
 // A receita diz onde cada trecho dos programas graficos (VU1) esta no executavel do disco.
 int rebuild_vu1(const Bytes &elf) {
     std::ifstream recipe("motor/vu1_receita.txt");
-    if (!recipe) fail("Falta o arquivo motor\\vu1_receita.txt. Extraia o pacote inteiro de novo.");
+    if (!recipe) fail(T("Falta o arquivo motor\\vu1_receita.txt. Extraia o pacote inteiro de novo.", "The file motor\\vu1_receita.txt is missing. Extract the whole package again."));
     std::string line;
     int count = 0;
     while (std::getline(recipe, line)) {
@@ -222,14 +223,14 @@ int rebuild_vu1(const Bytes &elf) {
         while (words >> token) {
             unsigned to = 0, from = 0, size = 0;
             if (std::sscanf(token.c_str(), "%x:%x:%x", &to, &from, &size) != 3) { hash = token; break; }
-            if (to > image.size() || size > image.size() - to || from > elf.size() || size > elf.size() - from) fail("A receita dos programas gráficos está corrompida.");
+            if (to > image.size() || size > image.size() - to || from > elf.size() || size > elf.size() - from) fail(T("A receita dos programas gráficos está corrompida.", "The graphics program recipe is corrupted."));
             std::copy_n(elf.begin() + from, size, image.begin() + to);
         }
-        if (sha256(image) != hash) fail("Um programa gráfico do jogo não conferiu (" + name + ").");
+        if (sha256(image) != hash) fail(T("Um programa gráfico do jogo não conferiu (", "A graphics program of the game did not match (") + name + ").");
         write_file(kWork / "vu1" / name, image);
         ++count;
     }
-    if (!count) fail("A receita dos programas gráficos está vazia. Extraia o pacote inteiro de novo.");
+    if (!count) fail(T("A receita dos programas gráficos está vazia. Extraia o pacote inteiro de novo.", "The graphics program recipe is empty. Extract the whole package again."));
     return count;
 }
 
@@ -277,7 +278,7 @@ void compile_all(unsigned asked) {
                     if (!stop.exchange(true)) {
                         std::error_code ec;
                         fs::copy_file(log, kLog, fs::copy_options::overwrite_existing, ec);
-                        error = "A compilação de " + stem + " falhou. Os detalhes estão em logs\\montagem.log.\nSe faltou memória, feche outros programas e abra o Amaterasu de novo: ele continua de onde parou.";
+                        error = T("A compilação de ", "Compiling ") + stem + T(" falhou. Os detalhes estão em logs\\montagem.log.\nSe faltou memória, feche outros programas e abra o Amaterasu de novo: ele continua de onde parou.", " failed. The details are in logs\\montagem.log.\nIf it ran out of memory, close other programs and open Amaterasu again: it resumes from where it stopped.");
                     }
                     break;
                 }
@@ -320,8 +321,8 @@ void link_game() {
     for (const char *folder : {"motor/lib", "motor/sistema"})
         for (const auto &entry : fs::directory_iterator(folder)) list << entry.path().generic_string() << "\n";
     list.close();
-    run_step("compilador\\zig.exe lld-link @" + (kWork / "ligar.rsp").generic_string(), "A junção final");
-    if (!MoveFileExA(fresh.c_str(), kGame, MOVEFILE_REPLACE_EXISTING)) fail("Não consegui gravar o jogo. Se o jogo estiver aberto, feche e abra o Amaterasu de novo.");
+    run_step("compilador\\zig.exe lld-link @" + (kWork / "ligar.rsp").generic_string(), T("A junção final", "The final link"));
+    if (!MoveFileExA(fresh.c_str(), kGame, MOVEFILE_REPLACE_EXISTING)) fail(T("Não consegui gravar o jogo. Se o jogo estiver aberto, feche e abra o Amaterasu de novo.", "Could not write the game. If the game is open, close it and open Amaterasu again."));
 }
 
 // A 1.0.0-beta gravava os caminhos na codificacao do Windows; agora tudo e UTF-8.
@@ -354,12 +355,12 @@ void write_config(const std::string &iso, const std::string &textures) {
     std::ofstream out("config.ini");
     for (const auto &line : lines) out << line << "\n";
     out.close();
-    if (!out) fail("Não consegui gravar o config.ini.");
+    if (!out) fail(T("Não consegui gravar o config.ini.", "Could not write config.ini."));
 }
 
 Bytes game_program(Iso &disc) {
     Bytes elf = disc.file(kElf);
-    if (sha256(elf) != kElfHash) fail("O jogo desta ISO é diferente do original europeu (SLES-55605).\nImagens modificadas ou traduzidas não funcionam.");
+    if (sha256(elf) != kElfHash) fail(T("O jogo desta ISO é diferente do original europeu (SLES-55605).\nImagens modificadas ou traduzidas não funcionam.", "The game in this ISO is different from the European original (SLES-55605).\nModified or translated images do not work."));
     return elf;
 }
 
@@ -398,15 +399,15 @@ void cancel_build() {
 
 void build(const std::string &iso, const std::string &textures, unsigned workers, bool keep) {
     for (const char *need : {"compilador/zig.exe", "motor/eerecomp.exe", "motor/vurecomp.exe", "motor/lib/libps2runtime.a", "motor/sistema/crt2.obj", "motor/include/ps2/generated.hpp"})
-        if (!fs::exists(need)) fail(std::string("Falta o arquivo ") + need + ".\nExtraia o pacote inteiro (não abra de dentro do .zip) e tente de novo.");
-    if (fs::space(".").available < 1ull << 30) fail("É necessário pelo menos 1 GB livre neste disco.");
+        if (!fs::exists(need)) fail(std::string(T("Falta o arquivo ", "Missing file ")) + need + T(".\nExtraia o pacote inteiro (não abra de dentro do .zip) e tente de novo.", ".\nExtract the whole package (do not run it from inside the .zip) and try again."));
+    if (fs::space(".").available < 1ull << 30) fail(T("É necessário pelo menos 1 GB livre neste disco.", "At least 1 GB of free space is needed on this disk."));
     const fs::path stamp = kWork / "versao.txt";
     std::string old;
     std::getline(std::ifstream(stamp) >> std::ws, old);
     if (fs::exists(kWork) && old != kVersion) fs::remove_all(kWork);
     std::error_code denied;
     fs::create_directories(kWork, denied);
-    if (denied) fail("O Windows não deixa gravar nesta pasta.\nMova a pasta do Amaterasu para outro lugar, como a Área de Trabalho, e tente de novo.");
+    if (denied) fail(T("O Windows não deixa gravar nesta pasta.\nMova a pasta do Amaterasu para outro lugar, como a Área de Trabalho, e tente de novo.", "Windows does not allow writing to this folder.\nMove the Amaterasu folder somewhere else, such as the Desktop, and try again."));
     std::ofstream(stamp) << kVersion << "\n";
 
     fs::remove(kBuilt, denied);
@@ -418,7 +419,7 @@ void build(const std::string &iso, const std::string &textures, unsigned workers
     write_file(kElf, elf);
     for (const Scene &scene : kScenes) {
         const Bytes data = disc.file(scene.path);
-        if (crc32(data) != scene.crc) fail(std::string("O arquivo ") + scene.path + " do disco está diferente do original.");
+        if (crc32(data) != scene.crc) fail(std::string(T("O arquivo ", "The file ")) + scene.path + T(" do disco está diferente do original.", " on the disc is different from the original."));
         char name[64];
         std::snprintf(name, sizeof name, "%08X_%08X.bin", kWindow, scene.crc);
         write_file(kWork / "cenas" / name, data);
@@ -430,8 +431,8 @@ void build(const std::string &iso, const std::string &textures, unsigned workers
         fs::create_directories(kWork / "gerado");
         std::ofstream(kWork / "entradas.txt").close();
         const std::string work = kWork.generic_string();
-        run_step("motor\\eerecomp.exe " + std::string(kElf) + " --entries " + work + "/entradas.txt --overlays " + work + "/cenas --out " + work + "/gerado", "A tradução");
-        run_step("motor\\vurecomp.exe " + work + "/vu1 " + work + "/gerado", "A tradução dos gráficos");
+        run_step("motor\\eerecomp.exe " + std::string(kElf) + " --entries " + work + "/entradas.txt --overlays " + work + "/cenas --text-hook 17D140:5 --text-hook 17D258:4 --text-hook 189640:5 --text-hook 18AF00:5 --text-hook 18B0C0:5 --text-hook 18B1B0:5 --text-hook 18B7F0:5 --text-hook 18C340:5 --text-hook 18CA40:5 --text-hook 18CAE0:5 --out " + work + "/gerado", T("A tradução", "Translating the game code"));
+        run_step("motor\\vurecomp.exe " + work + "/vu1 " + work + "/gerado", T("A tradução dos gráficos", "Translating the graphics programs"));
         std::ofstream(kWork / "traduzido.ok").close();
     }
 
@@ -476,7 +477,7 @@ int play_game(const std::string &iso, bool skip_start_screen) {
     PROCESS_INFORMATION info{};
     char command[] = "motor\\un5.exe";
     if (!CreateProcessA(nullptr, command, nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr, &start, &info))
-        fail("Não consegui abrir o jogo. O antivírus pode ter bloqueado o arquivo motor\\un5.exe.");
+        fail(T("Não consegui abrir o jogo. O antivírus pode ter bloqueado o arquivo motor\\un5.exe.", "Could not open the game. The antivirus may have blocked the file motor\\un5.exe."));
     AssignProcessToJobObject(g_job, info.hProcess);
     AllowSetForegroundWindow(info.dwProcessId);
     ResumeThread(info.hThread);

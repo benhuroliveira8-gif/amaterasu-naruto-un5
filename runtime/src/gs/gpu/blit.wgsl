@@ -11,6 +11,9 @@ struct Blit {
 
 @group(0) @binding(0) var<storage, read> pixels: array<u32>;
 @group(0) @binding(1) var<uniform> blit: Blit;
+@group(0) @binding(2) var smoothed: texture_2d<f32>;  // [Projeto N] imagem ja suavizada pelo SMAA (options & 4)
+
+// options: 1 = suavizacao rapida, 2 = reducao por area, 4 = usa a imagem do SMAA, 8 = linhas de TV, 16 = TV de tubo
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -29,11 +32,35 @@ fn vs(@builtin(vertex_index) i: u32) -> VertexOut {
 fn texel(base: u32, x: i32, y: i32) -> vec4<f32> {
     let cx = u32(clamp(x, 0, i32(blit.width) - 1));
     let cy = u32(clamp(y, 0, i32(blit.height) - 1));
+    if ((blit.options & 4u) != 0u) { return textureLoad(smoothed, vec2<u32>(cx, cy), 0); }
     return unpack4x8unorm(pixels[base + cy * blit.width + cx]);
+}
+
+// [Projeto N] imagem maior que a janela: media de todos os pontos cobertos por cada ponto da tela.
+// O bilinear comum le so 2x2 e pula o resto (em 4x/5x o serrilhado voltava ai).
+fn area(base: u32, t: vec2<f32>, ratio: vec2<f32>) -> vec4<f32> {
+    let reach = ratio * 0.5 + 0.5;
+    let first = vec2<i32>(floor(t - reach));
+    let last = vec2<i32>(floor(t + reach));
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var y = first.y; y <= last.y; y++) {
+        let wy = clamp(reach.y - abs(f32(y) + 0.5 - t.y), 0.0, 1.0);
+        if (wy <= 0.0) { continue; }
+        for (var x = first.x; x <= last.x; x++) {
+            let w = wy * clamp(reach.x - abs(f32(x) + 0.5 - t.x), 0.0, 1.0);
+            if (w <= 0.0) { continue; }
+            sum += texel(base, x, y) * w;
+            total += w;
+        }
+    }
+    return sum / total;
 }
 
 fn sample(base: u32, uv: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(f32(blit.width), f32(blit.height));
+    let ratio = size / vec2<f32>(f32(blit.out_width), f32(blit.out_height));
+    if ((blit.options & 2u) != 0u && max(ratio.x, ratio.y) > 1.0) { return area(base, uv * size, max(ratio, vec2<f32>(1.0))); }
     let scale = max(floor(vec2<f32>(f32(blit.out_width), f32(blit.out_height)) / size), vec2<f32>(1.0));
     let t = uv * size;
     let d = fract(t) - 0.5;
@@ -50,7 +77,7 @@ fn sample(base: u32, uv: vec2<f32>) -> vec4<f32> {
 
 fn scene(uv: vec2<f32>) -> vec3<f32> {
     var c = sample(blit.current, uv).rgb;
-    if (blit.blend != 0u) { c = (c + sample(blit.previous, uv).rgb) * 0.5; }
+    if (blit.blend != 0u && (blit.options & 4u) == 0u) { c = (c + sample(blit.previous, uv).rgb) * 0.5; }
     return c;
 }
 
@@ -77,9 +104,61 @@ fn edge_aa(uv: vec2<f32>, center: vec3<f32>) -> vec3<f32> {
     return select(b, a, lb < low || lb > high);
 }
 
+// [Projeto N] Filtro de TV antiga: 240 linhas, como a imagem que uma TV de tubo mostrava.
+fn picture(uv: vec2<f32>) -> vec3<f32> {
+    let c = scene(uv);
+    if ((blit.options & 1u) != 0u) { return edge_aa(uv, c); }
+    return c;
+}
+
+fn beam(uv: vec2<f32>, c: vec3<f32>, strength: f32) -> vec3<f32> {
+    let line = abs(fract(uv.y * 240.0) - 0.5) * 2.0;  // 0 no meio da linha, 1 entre duas linhas
+    // as partes claras "engordam" a linha, como no tubo
+    let width = mix(1.0, 0.45, luma(c));
+    return c * (1.0 - strength * width * smoothstep(0.15, 1.0, line));
+}
+
+fn tube(position: vec2<f32>, uv: vec2<f32>) -> vec3<f32> {
+    let p = uv * 2.0 - 1.0;
+    let q = p * (1.0 + vec2<f32>(p.y * p.y * 0.028, p.x * p.x * 0.045));
+    let at = q * 0.5 + 0.5;
+    let edge = (1.0 - smoothstep(vec2<f32>(0.992), vec2<f32>(1.0), abs(q)));
+    let px = vec2<f32>(1.0 / 640.0, 1.0 / 480.0);
+    var c = picture(at) * 0.6 + (scene(at + vec2<f32>(px.x * 0.7, 0.0)) + scene(at - vec2<f32>(px.x * 0.7, 0.0))) * 0.2;
+    // brilho que vaza ao redor das partes claras
+    var glow = vec3<f32>(0.0);
+    for (var i = 0; i < 8; i++) {
+        let a = f32(i) * 0.785398;
+        glow += scene(at + vec2<f32>(cos(a), sin(a)) * px * 3.5);
+    }
+    glow = glow / 8.0;
+    c += glow * glow * 0.16;
+    c = beam(at, c, 0.55);
+    // trios vermelho/verde/azul da tela
+    let column = u32(position.x) % 3u;
+    let mask = select(select(vec3<f32>(0.86, 0.86, 1.10), vec3<f32>(0.86, 1.10, 0.86), column == 1u), vec3<f32>(1.10, 0.86, 0.86), column == 0u);
+    c = c * mask * 1.22;
+    let shade = 1.0 - 0.22 * dot(p * p, p * p) * 0.5;
+    return c * shade * edge.x * edge.y;
+}
+
 @fragment
 fn fs(in: VertexOut) -> @location(0) vec4<f32> {
-    var c = scene(in.uv);
-    if ((blit.options & 1u) != 0u) { c = edge_aa(in.uv, c); }
+    var c: vec3<f32>;
+    if ((blit.options & 16u) != 0u) { c = tube(in.position.xy, in.uv); }
+    else {
+        c = picture(in.uv);
+        if ((blit.options & 8u) != 0u) { c = beam(in.uv, c, 0.38) * 1.10; }
+    }
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
+// [Projeto N] imagem do jogo sem escala, entrada do SMAA
+@fragment
+fn fs_raw(in: VertexOut) -> @location(0) vec4<f32> {
+    let p = vec2<u32>(in.position.xy);
+    let at = p.y * blit.width + p.x;
+    var c = unpack4x8unorm(pixels[blit.current + at]);
+    if (blit.blend != 0u) { c = (c + unpack4x8unorm(pixels[blit.previous + at])) * 0.5; }
+    return vec4<f32>(c.rgb, 1.0);
 }

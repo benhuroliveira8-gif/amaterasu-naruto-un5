@@ -39,7 +39,7 @@
     },
     {
       "id": "widescreen", "label": "Widescreen", "group": "Graphics",
-      "help": "Shows more of the scene on a 16:9 screen. The HUD gets a little wider.",
+      "help": "Shows more of the scene on a 16:9 screen.",
       "choices": [
         { "label": "16:9", "set": { "graficos/tela_16x9": "1" } },
         { "label": "4:3", "set": { "graficos/tela_16x9": "0" } }

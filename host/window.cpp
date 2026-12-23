@@ -263,6 +263,7 @@ void poll() {
     }
     poll_port(0);
     poll_port(1);
+    pn_menu::poll_hotkeys(g_pads[0], g_pads[1]);  // [Projeto N]
 }
 
 void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
@@ -304,6 +305,18 @@ void pace() {
     const PaceTimer timer;
     if (pn_menu::is_open()) {  // [Projeto N] o som esta pausado: nao espera a fila esvaziar
         SDL_Delay(16);
+        return;
+    }
+    if (const int speed = pn_menu::fast_speed(); speed > 1) {  // [Projeto N] avanco rapido: o relogio e o do PC, sem som
+        static std::uint64_t next = 0;
+        const std::uint64_t frequency = SDL_GetPerformanceFrequency(), period = frequency / static_cast<std::uint64_t>((ps2::g_options.pal ? 50 : 60) * speed);
+        std::uint64_t now = SDL_GetPerformanceCounter();
+        if (next + period * 4 < now || next > now + period * 4) next = now;
+        while (now < next) {
+            if (next - now > frequency / 500) SDL_Delay(1);
+            now = SDL_GetPerformanceCounter();
+        }
+        next += period;
         return;
     }
     if (g_audio) {
@@ -386,10 +399,11 @@ void show_speed() {
                   static_cast<double>(frames) / seconds, (cpu - cpu_start) / seconds * 100.0, (gpu - gpu_start) / (seconds * 10.0),
                   (emu - emu_start) / (seconds * 10.0), (vu - vu_start) / (seconds * 10.0), (gs - gs_start) / (seconds * 10.0), resident_mb(), queued);
     if (!g_pn_stats) {
+        const bool en = pn_menu::in_english();
         if (std::getenv("PN_TEX_HD"))
-            std::snprintf(title, sizeof title, "Projeto Amaterasu Naruto UN5  -  %.0f fps  -  texturas HD %s (F4)  (F3: detalhes, F11: tela cheia)",
-                          static_cast<double>(frames) / seconds, ::pn_hd::live() ? "ligadas" : "desligadas");
-        else std::snprintf(title, sizeof title, "Projeto Amaterasu Naruto UN5  -  %.0f fps  (F3: detalhes, F11: tela cheia)", static_cast<double>(frames) / seconds);
+            std::snprintf(title, sizeof title, "Projeto Amaterasu Naruto UN5  -  %.0f fps  -  %s %s (F4)  (F3: %s, F11: %s)", static_cast<double>(frames) / seconds,
+                          en ? "HD textures" : "texturas HD", ::pn_hd::live() ? (en ? "on" : "ligadas") : (en ? "off" : "desligadas"), en ? "details" : "detalhes", en ? "fullscreen" : "tela cheia");
+        else std::snprintf(title, sizeof title, "Projeto Amaterasu Naruto UN5  -  %.0f fps  (F3: %s, F11: %s)", static_cast<double>(frames) / seconds, en ? "details" : "detalhes", en ? "fullscreen" : "tela cheia");
     }
     if (g_pn_stats && interpreted > interpreted_start) {
         const std::size_t used = std::strlen(title);
@@ -414,7 +428,7 @@ void on_vblank() {
 }
 
 void queue_audio(const std::int16_t *samples, std::size_t frames) {
-    if (pn_menu::is_open()) return;  // [Projeto N]
+    if (pn_menu::is_open() || pn_menu::fast_speed() > 1) return;  // [Projeto N]
     if (SDL_GetQueuedAudioSize(g_audio) > 500 * kAudioBytesPerMs) return;
     static thread_local std::vector<std::int16_t> scaled;  // [Projeto N] volume / mudo do menu
     scaled.assign(samples, samples + frames * 2);
@@ -486,7 +500,9 @@ int run_window(const std::function<int()> &emulate) {
         return emulate();
     }
     ps2::g_options.on_vblank = [] {
-        ps2::post_present();
+        static unsigned skipped = 0;  // [Projeto N] no avanco rapido mostra so parte dos quadros (o VSync seguraria o jogo)
+        const int speed = pn_menu::fast_speed();
+        if (speed < 2 || ++skipped % static_cast<unsigned>(speed) == 0) ps2::post_present();
         pace();
         pn_menu::on_ee_vblank();
         while (pn_menu::paused() && !pn_menu::step_frame()) {  // [Projeto N] jogo parado com o menu aberto

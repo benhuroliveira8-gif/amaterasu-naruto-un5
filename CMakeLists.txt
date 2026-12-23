@@ -57,6 +57,8 @@ add_library(ps2runtime STATIC
     runtime/src/gs/gif.cpp
     runtime/src/gs/queue.cpp
     runtime/src/gs/raster.cpp
+    runtime/src/pn_traducao.cpp
+    runtime/src/pn_estado.cpp
     runtime/src/iop/cpu.cpp
     runtime/src/iop/kernel.cpp
     runtime/src/iop/libs.cpp
@@ -81,7 +83,12 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
     add_custom_command(OUTPUT "${PS2_BLIT_WGSL}"
         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/blit.wgsl -DOUT=${PS2_BLIT_WGSL} -DNAME=kBlitShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
         DEPENDS runtime/src/gs/gpu/blit.wgsl cmake/embed.cmake)
-    target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/pn_texdump.cpp runtime/src/gs/pn_texhash.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}")
+    set(PS2_SMAA_WGSL "${CMAKE_BINARY_DIR}/smaa_wgsl.cpp")
+    add_custom_command(OUTPUT "${PS2_SMAA_WGSL}"
+        COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/smaa.wgsl -DOUT=${PS2_SMAA_WGSL} -DNAME=kSmaaShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+        DEPENDS runtime/src/gs/gpu/smaa.wgsl cmake/embed.cmake)
+    target_include_directories(ps2runtime PRIVATE third_party/smaa)
+    target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/pn_smaa.cpp runtime/src/gs/gpu/pn_texdump.cpp runtime/src/gs/pn_texhash.cpp runtime/src/gs/pn_hud.cpp runtime/src/gs/pn_botoes.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}" "${PS2_SMAA_WGSL}")
     target_compile_definitions(ps2runtime PUBLIC PS2_GPU)
     if(EMSCRIPTEN)
         target_compile_options(ps2runtime PUBLIC --use-port=emdawnwebgpu)

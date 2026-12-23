@@ -5,6 +5,7 @@
 #include "snr2.hpp"
 
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -16,6 +17,8 @@ struct CodegenOptions {
     std::string output;
     std::uint32_t unit_bits = 14;
     std::set<std::uint32_t> probes;
+    // [Amaterasu] funcoes de texto do jogo: endereco -> registrador com o ponteiro do texto
+    std::map<std::uint32_t, int> text_hooks;
 };
 
 struct Translation {
