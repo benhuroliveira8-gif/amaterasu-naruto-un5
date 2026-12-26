@@ -1285,7 +1285,12 @@ bool present_empty() {
     r.dispfb[0] = r.dispfb[1] = 0x1070;
     r.display[0] = 0x1FF9FF02049290ull;
     r.display[1] = 0x1FF9FF02048290ull;
-    return present(r);
+    const DisplayRegs before = g_last_regs;  // o ultimo quadro do jogo continua valendo depois
+    const bool have = g_have_last_regs;
+    const bool ok = present(r);
+    g_last_regs = before;
+    g_have_last_regs = have;
+    return ok;
 }
 
 bool present(const DisplayRegs &r) {

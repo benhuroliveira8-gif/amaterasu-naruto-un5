@@ -1,0 +1,3 @@
+hd.modelo: pesos da rede "realesr-animevideov3" (4x), do projeto Real-ESRGAN (https://github.com/xinntao/Real-ESRGAN),
+convertidos para um arquivo simples. A conta e feita pelo nosso codigo (AmaterasuSr.cpp, em third_party/ppsspp).
+Serve para deixar nitidas, no PC de cada um, as texturas do Heroes 3 que nao tem versao em HD.

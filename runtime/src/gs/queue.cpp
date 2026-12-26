@@ -14,8 +14,13 @@
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #else
-#include <chrono>
 #include <thread>
 #endif
 
@@ -44,6 +49,31 @@ void futex_wait(std::atomic<std::uint32_t> &word, std::uint32_t seen, int timeou
 }
 
 void futex_wake(std::atomic<std::uint32_t> &word) { syscall(SYS_futex, reinterpret_cast<std::uint32_t *>(&word), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0); }
+#elif defined(_WIN32)
+// [Projeto N] O mesmo mecanismo do Linux. Antes, quem punha trabalho na fila avisava por um caminho e quem dormia esperava
+// por outro: a thread so acordava no fim do prazo (ate 50 ms) e o jogo engasgava.
+struct Address {
+    using Wait = BOOL(WINAPI *)(volatile VOID *, PVOID, SIZE_T, DWORD);
+    using Wake = VOID(WINAPI *)(PVOID);
+    Wait wait = nullptr;
+    Wake wake = nullptr;
+    Address() {
+        HMODULE m = LoadLibraryW(L"api-ms-win-core-synch-l1-2-0.dll");
+        if (!m) m = LoadLibraryW(L"kernelbase.dll");
+        if (!m) return;
+        wait = reinterpret_cast<Wait>(reinterpret_cast<void *>(GetProcAddress(m, "WaitOnAddress")));
+        wake = reinterpret_cast<Wake>(reinterpret_cast<void *>(GetProcAddress(m, "WakeByAddressAll")));
+        if (!wake) wait = nullptr;
+    }
+};
+const Address &address() { static const Address a; return a; }
+
+void futex_wait(std::atomic<std::uint32_t> &word, std::uint32_t seen, int timeout_ms) {
+    if (address().wait) address().wait(&word, &seen, sizeof seen, timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms));
+    else if (word.load() == seen) Sleep(timeout_ms == 0 ? 0 : 1);
+}
+
+void futex_wake(std::atomic<std::uint32_t> &word) { if (address().wake) address().wake(&word); }
 #endif
 
 }
@@ -61,7 +91,7 @@ void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen) {
     const WaitTimer timer;
 #ifdef __EMSCRIPTEN__
     emscripten_futex_wait(&value, seen, INFINITY);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(_WIN32)
     futex_wait(value, seen, -1);
 #else
     value.wait(seen);
@@ -71,7 +101,7 @@ void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen) {
 void notify(std::atomic<std::uint32_t> &value) {
 #ifdef __EMSCRIPTEN__
     emscripten_futex_wake(&value, INT_MAX);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(_WIN32)
     futex_wake(value);
 #else
     value.notify_all();
@@ -114,6 +144,7 @@ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *d
         }
         producer_waiting_.store(1);
         if (head + pad + need - tail_.load() > capacity_) wait(freed_, seen);
+        producer_waiting_.store(0);
     }
     std::uint8_t *at = buffer_.get() + head % capacity_;
     const Header h{type, bytes, arg0, arg1};
@@ -143,19 +174,14 @@ bool Ring::peek(Header &header, const std::uint8_t *&payload) {
 void Ring::pop(const Header &header) {
     tail_.store(tail_.load(std::memory_order_relaxed) + sizeof(Header) + align16(header.bytes), std::memory_order_release);
     freed_.fetch_add(1);
-    if (producer_waiting_.exchange(0)) notify(freed_);
+    // [Projeto N] A bandeira so e baixada por quem espera. Antes era baixada aqui: se este aviso chegasse entre o
+    // produtor conferir a fila e dormir, ele se perdia, os proximos nao avisavam mais e o jogo parava para sempre.
+    if (producer_waiting_.load()) notify(freed_);
 }
 
 void Ring::wake() {
     posted_.fetch_add(1);
-#if !defined(__EMSCRIPTEN__) && !defined(__linux__)
-    if (consumer_waiting_.exchange(0)) {
-        std::lock_guard<std::mutex> lock(wake_mutex_);
-        wake_cv_.notify_all();
-    }
-#else
     if (consumer_waiting_.exchange(0)) notify(posted_);
-#endif
 }
 
 void Ring::wait_for_work(int timeout_ms) {
@@ -169,14 +195,11 @@ void Ring::wait_for_work(int timeout_ms) {
 #ifdef __EMSCRIPTEN__
     if (emscripten_is_main_browser_thread()) ps2_wait_async(&posted_, seen, timeout_ms);
     else emscripten_futex_wait(&posted_, seen, timeout_ms);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(_WIN32)
     futex_wait(posted_, seen, timeout_ms);
 #else
-    std::unique_lock<std::mutex> lock(wake_mutex_);
-    const auto woken = [&] { return posted_.load() != seen || head_.load() != tail_.load(); };
-    if (timeout_ms < 0) wake_cv_.wait(lock, woken);
-    else wake_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), woken);
-    consumer_waiting_.store(0);
+    (void)seen;
+    std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms < 0 ? 1 : std::min(timeout_ms, 1)));
 #endif
 }
 

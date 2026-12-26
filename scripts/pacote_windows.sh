@@ -77,6 +77,13 @@ cp "$ROOT/third_party/xxhash/LICENSE" "$p/creditos/LICENSE_xxHash.txt"
 cp "$ROOT/third_party/smaa/LICENSE.txt" "$p/creditos/LICENSE_SMAA.txt"
 cp "$ROOT/montador/licencas/"* "$p/creditos/"
 cp -r "$ROOT/traducao" "$p/"
+# expansao Heroes 3: PPSSPP compilado por scripts/ppsspp_windows.sh
+if [ -d "$DEPS/heroes3" ]; then
+  cp -r "$DEPS/heroes3" "$p/motor/"
+  mkdir -p "$p/creditos/PPSSPP"
+  cp "$ROOT/third_party/realesrgan/LICENSE.txt" "$p/creditos/LICENSE_Real-ESRGAN.txt"
+  cp "$ROOT/third_party/ppsspp/"* "$ROOT/scripts/ppsspp_windows.sh" "$p/creditos/PPSSPP/"
+fi
 VERSION=$(sed -n 's/.*AMATERASU_VERSAO "\(.*\)"/\1/p' "$ROOT/host/versao.hpp")
 (cd "$OUT" && zip -q -r -9 "Amaterasu-$VERSION-Windows-x64.zip" Amaterasu)
 sha256sum "$OUT/Amaterasu-$VERSION-Windows-x64.zip"

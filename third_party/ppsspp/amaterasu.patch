@@ -1,0 +1,1020 @@
+diff --git a/Common/Render/Text/draw_text_uwp.cpp b/Common/Render/Text/draw_text_uwp.cpp
+index a35b0ef..3d814f2 100644
+--- a/Common/Render/Text/draw_text_uwp.cpp
++++ b/Common/Render/Text/draw_text_uwp.cpp
+@@ -11,7 +11,7 @@
+ #include "Common/StringUtils.h"
+ #include "Common/File/Path.h"
+ 
+-#if defined(_WIN32)
++#if defined(_WIN32) && !defined(__MINGW32__)
+ 
+ #include <string>
+ #include <cmath>
+diff --git a/Core/CMakeLists.txt b/Core/CMakeLists.txt
+index 55e2b70..fc6c11e 100644
+--- a/Core/CMakeLists.txt
++++ b/Core/CMakeLists.txt
+@@ -357,6 +357,8 @@ add_library(Core STATIC
+ 	FileSystems/DiscImageMemstickFileSystem.cpp
+ 	FileSystems/BlobFileSystem.h
+ 	FileSystems/DiscImageMemstickFileSystem.h
++	FileSystems/AmaterasuOverlay.cpp
++	FileSystems/AmaterasuOverlay.h
+ 	FileSystems/BlockDevices.cpp
+ 	FileSystems/BlockDevices.h
+ 	FileSystems/CSOCompress.cpp
+@@ -807,7 +809,7 @@ setup_target_project(Core Core)
+ add_custom_target(GitVersion DEPENDS something_that_never_exists)
+ 
+ set(WIN_VERSION_CMD "")
+-if (WIN32)
++if (WIN32 AND NOT MINGW)
+ 	set(WIN_VERSION_CMD COMMAND ${CMAKE_SOURCE_DIR}/Windows/git-version-gen.cmd PPSSPPWindows)
+ endif()
+ 
+diff --git a/Core/FileSystems/AmaterasuOverlay.cpp b/Core/FileSystems/AmaterasuOverlay.cpp
+new file mode 100644
+index 0000000..22c050e
+--- /dev/null
++++ b/Core/FileSystems/AmaterasuOverlay.cpp
+@@ -0,0 +1,96 @@
++#include "Core/FileSystems/AmaterasuOverlay.h"
++
++#include <algorithm>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include "Core/FileSystems/BlockDevices.h"
++
++#ifdef _WIN32
++#define AMATERASU_API extern "C" __declspec(dllexport)
++#else
++#define AMATERASU_API extern "C" __attribute__((visibility("default")))
++#endif
++
++namespace {
++typedef bool (*ReadFn)(void *disc, uint64_t offset, uint32_t size, void *out);
++typedef void (*BuildFn)(void *disc, ReadFn read);
++
++std::mutex g_lock;
++std::map<uint64_t, std::vector<uint8_t>> g_parts;  // posicao no disco -> dados, sem sobreposicao
++BuildFn g_build = nullptr;
++bool g_built = false;
++std::string g_hidden;
++
++class OverlayDevice : public BlockDevice {
++public:
++	explicit OverlayDevice(BlockDevice *inner) : BlockDevice(nullptr), inner_(inner) {}
++	bool ReadBlock(int block, u8 *out, bool uncached) override {
++		if (!inner_->ReadBlock(block, out, uncached)) return false;
++		Paint((u64)block * 2048, 2048, out);
++		return true;
++	}
++	bool ReadBlocks(u32 first, int count, u8 *out) override {
++		if (!inner_->ReadBlocks(first, count, out)) return false;
++		Paint((u64)first * 2048, (u64)count * 2048, out);
++		return true;
++	}
++	u32 GetNumBlocks() const override { return inner_->GetNumBlocks(); }
++	u64 GetUncompressedSize() const override { return inner_->GetUncompressedSize(); }
++	bool IsDisc() const override { return inner_->IsDisc(); }
++
++private:
++	static bool Read(void *disc, uint64_t offset, uint32_t size, void *out) {
++		BlockDevice *d = (BlockDevice *)disc;
++		u8 sector[2048];
++		u8 *to = (u8 *)out;
++		while (size) {
++			if (!d->ReadBlock((int)(offset / 2048), sector)) return false;
++			const uint32_t in = (uint32_t)(offset % 2048), n = std::min(size, 2048 - in);
++			memcpy(to, sector + in, n);
++			to += n; offset += n; size -= n;
++		}
++		return true;
++	}
++	void Paint(u64 at, u64 size, u8 *out) {
++		std::lock_guard<std::mutex> guard(g_lock);
++		if (!g_built) {
++			g_built = true;
++			if (g_build) { BuildFn f = g_build; g_lock.unlock(); f(inner_.get(), Read); g_lock.lock(); }
++		}
++		auto it = g_parts.upper_bound(at);
++		if (it != g_parts.begin()) --it;
++		for (; it != g_parts.end() && it->first < at + size; ++it) {
++			const u64 a = std::max<u64>(at, it->first), b = std::min<u64>(at + size, it->first + it->second.size());
++			if (a < b) memcpy(out + (a - at), it->second.data() + (a - it->first), (size_t)(b - a));
++		}
++	}
++	std::unique_ptr<BlockDevice> inner_;
++};
++}  // namespace
++
++// Chamado antes de retro_load_game. build roda na primeira leitura do disco e entrega as trocas por amaterasu_part.
++AMATERASU_API void amaterasu_disc(BuildFn build, const char *hidden) {
++	std::lock_guard<std::mutex> guard(g_lock);
++	g_parts.clear();
++	g_build = build;
++	g_built = false;
++	g_hidden = hidden ? hidden : "";
++}
++AMATERASU_API void amaterasu_part(uint64_t offset, const void *data, size_t size) {
++	std::lock_guard<std::mutex> guard(g_lock);
++	g_parts[offset].assign((const uint8_t *)data, (const uint8_t *)data + size);
++}
++
++BlockDevice *AmaterasuWrap(BlockDevice *device) {
++	std::lock_guard<std::mutex> guard(g_lock);
++	return g_build && device->IsDisc() ? new OverlayDevice(device) : device;
++}
++bool AmaterasuHidden(std::string_view path) {
++	std::lock_guard<std::mutex> guard(g_lock);
++	return !g_hidden.empty() && path.find(g_hidden) != path.npos;
++}
+diff --git a/Core/FileSystems/AmaterasuOverlay.h b/Core/FileSystems/AmaterasuOverlay.h
+new file mode 100644
+index 0000000..e8b0b36
+--- /dev/null
++++ b/Core/FileSystems/AmaterasuOverlay.h
+@@ -0,0 +1,8 @@
++#pragma once
++// Projeto Amaterasu: dados do anfitriao por cima da leitura do disco (traducao, por exemplo). A ISO nunca e alterada.
++#include <cstddef>
++#include <cstdint>
++#include <string_view>
++class BlockDevice;
++BlockDevice *AmaterasuWrap(BlockDevice *device);
++bool AmaterasuHidden(std::string_view path);
+diff --git a/Core/FileSystems/BlockDevices.cpp b/Core/FileSystems/BlockDevices.cpp
+index dd3e724..fed8f81 100644
+--- a/Core/FileSystems/BlockDevices.cpp
++++ b/Core/FileSystems/BlockDevices.cpp
+@@ -31,6 +31,7 @@
+ #include "Common/StringUtils.h"
+ #include "Core/Loaders.h"
+ #include "Core/FileSystems/BlockDevices.h"
++#include "Core/FileSystems/AmaterasuOverlay.h"
+ #include "Core/FileSystems/ISOFileSystem.h"
+ #include "Core/Util/PathUtil.h"
+ #include "libchdr/chd.h"
+@@ -287,7 +288,7 @@ BlockDevice *ConstructBlockDevice(FileLoader *fileLoader, std::string *errorStri
+ 		return nullptr;
+ 	}
+ 
+-	return device;
++	return AmaterasuWrap(device);
+ }
+ 
+ bool PartitionBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached) {
+diff --git a/Core/FileSystems/MetaFileSystem.cpp b/Core/FileSystems/MetaFileSystem.cpp
+index abf6386..298136e 100644
+--- a/Core/FileSystems/MetaFileSystem.cpp
++++ b/Core/FileSystems/MetaFileSystem.cpp
+@@ -23,6 +23,7 @@
+ #include "Common/Serialize/SerializeMap.h"
+ #include "Common/StringUtils.h"
+ #include "Core/FileSystems/MetaFileSystem.h"
++#include "Core/FileSystems/AmaterasuOverlay.h"
+ #include "Core/HLE/sceKernelThread.h"
+ #include "Core/Reporting.h"
+ #include "Core/System.h"
+@@ -192,6 +193,7 @@ int MetaFileSystem::MapFilePath(std::string_view _inpath, std::string *outpath,
+ 	std::string realpath;
+ 
+ 	std::string inpath(_inpath);
++	if (AmaterasuHidden(inpath)) return error;
+ 
+ 	// "ms0:/file.txt" is equivalent to "   ms0:/file.txt".  Yes, really.
+ 	if (inpath.find(':') != inpath.npos) {
+diff --git a/Core/HLE/NetInetConstants.cpp b/Core/HLE/NetInetConstants.cpp
+index 7c30a77..fe2e7c8 100644
+--- a/Core/HLE/NetInetConstants.cpp
++++ b/Core/HLE/NetInetConstants.cpp
+@@ -172,6 +172,22 @@ int convertMSGFlagsHost2PSP(int flags) {
+ 	}
+ #endif
+ 
++#if defined(__MINGW32__)  // valores de ws2ipdef.h que faltam nos cabecalhos do mingw
++#ifndef TCP_MAXSEG
++#define TCP_MAXSEG 4
++#endif
++#ifndef TCP_KEEPALIVE
++#define TCP_KEEPALIVE 3
++#endif
++#ifndef TCP_KEEPCNT
++#define TCP_KEEPCNT 16
++#endif
++#ifndef TCP_KEEPINTVL
++#define TCP_KEEPINTVL 17
++#endif
++#endif
++
++
+ 	return flgs;
+ }
+ 
+diff --git a/Core/HLE/proAdhoc.cpp b/Core/HLE/proAdhoc.cpp
+index 711fdf0..fb75925 100644
+--- a/Core/HLE/proAdhoc.cpp
++++ b/Core/HLE/proAdhoc.cpp
+@@ -79,6 +79,22 @@
+ #define INADDR_NONE 0xFFFFFFFF
+ #endif
+ 
++#if defined(__MINGW32__)  // valores de ws2ipdef.h que faltam nos cabecalhos do mingw
++#ifndef TCP_MAXSEG
++#define TCP_MAXSEG 4
++#endif
++#ifndef TCP_KEEPALIVE
++#define TCP_KEEPALIVE 3
++#endif
++#ifndef TCP_KEEPCNT
++#define TCP_KEEPCNT 16
++#endif
++#ifndef TCP_KEEPINTVL
++#define TCP_KEEPINTVL 17
++#endif
++#endif
++
++
+ uint16_t portOffset;
+ uint32_t minSocketTimeoutUS;
+ uint32_t fakePoolSize = 0;
+diff --git a/GPU/CMakeLists.txt b/GPU/CMakeLists.txt
+index 7a23a6d..814f5e9 100644
+--- a/GPU/CMakeLists.txt
++++ b/GPU/CMakeLists.txt
+@@ -152,6 +152,8 @@ set(GPU_SOURCES
+ 	Common/PostShader.cpp
+ 	Common/PostShader.h
+ 	Common/TextureReplacer.cpp
++	Common/AmaterasuHd.cpp
++	Common/AmaterasuSr.cpp
+ 	Common/TextureReplacer.h
+ 	Common/ReplacedTexture.cpp
+ 	Common/ReplacedTexture.h
+diff --git a/GPU/Common/AmaterasuHd.cpp b/GPU/Common/AmaterasuHd.cpp
+new file mode 100644
+index 0000000..1d180c8
+--- /dev/null
++++ b/GPU/Common/AmaterasuHd.cpp
+@@ -0,0 +1,263 @@
++#include "GPU/Common/AmaterasuHd.h"
++
++#include <algorithm>
++#include <cmath>
++#include <condition_variable>
++#include <cstdio>
++#include <cstring>
++#include <deque>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <zlib.h>
++
++#include "Common/Data/Format/PNGLoad.h"
++#include "Common/File/Path.h"
++#include "Common/Log.h"
++#include "GPU/Common/AmaterasuSr.h"
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#define AMATERASU_API extern "C" __declspec(dllexport)
++#else
++#include <unistd.h>
++#define AMATERASU_API extern "C" __attribute__((visibility("default")))
++#endif
++
++namespace {
++namespace fs = std::filesystem;
++using Key = std::pair<uint64_t, uint32_t>;
++fs::path U8(const std::string &s) { return fs::u8path(s); }
++
++struct Patch { int w = 0, h = 0; std::vector<uint8_t> px; };
++
++std::mutex g_lock;
++std::condition_variable g_wake;
++std::map<Key, std::unique_ptr<AmaterasuImage>> g_images;
++std::deque<AmaterasuImage *> g_queue;
++std::vector<std::thread> g_threads;
++std::map<Key, Patch> g_patches;
++std::string g_folder;
++bool g_on = false, g_stop = false;
++std::atomic<uint64_t> g_clock{0};
++std::atomic<uint64_t> g_bytes{0};
++std::atomic<int> g_made{0}, g_left{0};
++
++std::string Name(const AmaterasuImage &i) {
++	char t[64];
++	snprintf(t, sizeof(t), "%016llx%08x.hd", (unsigned long long)i.clut, i.hash);
++	return t;
++}
++bool Read(AmaterasuImage &i, std::vector<uint8_t> &px) {
++	std::ifstream f(U8(g_folder) / Name(i), std::ios::binary);
++	std::vector<char> z((std::istreambuf_iterator<char>(f)), {});
++	uint32_t head[3];
++	if (z.size() < 12) return false;
++	memcpy(head, z.data(), 12);
++	if (head[0] != 0x31444850 || head[1] != (uint32_t)i.w * 4 || head[2] != (uint32_t)i.h * 4) return false;
++	px.resize((size_t)i.w * i.h * 64);
++	uLongf n = (uLongf)px.size();
++	return uncompress(px.data(), &n, (const Bytef *)z.data() + 12, (uLong)z.size() - 12) == Z_OK && n == px.size();
++}
++void Write(const AmaterasuImage &i, const std::vector<uint8_t> &px) {
++	uLongf n = compressBound((uLong)px.size());
++	std::vector<uint8_t> z(n + 12);
++	const uint32_t head[3] = {0x31444850, (uint32_t)i.w * 4, (uint32_t)i.h * 4};
++	memcpy(z.data(), head, 12);
++	if (compress2(z.data() + 12, &n, px.data(), (uLong)px.size(), 3) != Z_OK) return;
++	const fs::path to = U8(g_folder) / Name(i), tmp = U8(g_folder) / (Name(i) + ".novo");
++	std::error_code ec;
++	{
++		std::ofstream f(tmp, std::ios::binary);
++		f.write((const char *)z.data(), n + 12);
++		if (!f) return;
++	}
++	fs::rename(tmp, to, ec);
++}
++// chamado com a trava: solta da memoria as imagens que nao aparecem ha mais tempo (continuam no disco)
++void Trim() {
++	while (g_bytes > (700ull << 20)) {
++		AmaterasuImage *old = nullptr;
++		for (auto &kv : g_images) if (kv.second->state == AmaterasuImage::READY && !kv.second->pixels.empty() && (!old || kv.second->used < old->used)) old = kv.second.get();
++		if (!old || old->used + 200 > g_clock) return;
++		g_bytes -= old->pixels.size();
++		std::vector<uint8_t>().swap(old->pixels);
++		old->state = AmaterasuImage::WAITING;
++	}
++}
++void Work() {
++#ifdef _WIN32
++	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
++#else
++	(void)!nice(15);
++#endif
++	std::unique_lock<std::mutex> l(g_lock);
++	for (;;) {
++		g_wake.wait(l, [] { return g_stop || !g_queue.empty(); });
++		if (g_stop) return;
++		AmaterasuImage *i = g_queue.front();
++		g_queue.pop_front();
++		std::vector<uint8_t> src;
++		src.swap(i->source);
++		l.unlock();
++		std::vector<uint8_t> px;
++		bool ok = Read(*i, px);
++		if (!ok) {
++			px = pn_sr::upscale(src.data(), i->w, i->h, 1);
++			ok = !px.empty();
++			if (ok) { Write(*i, px); ++g_made; }
++		}
++		l.lock();
++		--g_left;
++		if (ok) {
++			i->pixels.swap(px);
++			i->used = ++g_clock;
++			g_bytes += i->pixels.size();
++			i->state = AmaterasuImage::READY;
++			Trim();
++		} else i->state = AmaterasuImage::FAILED;
++	}
++}
++void Stop() {
++	{
++		std::lock_guard<std::mutex> l(g_lock);
++		g_stop = true;
++	}
++	g_wake.notify_all();
++	for (auto &t : g_threads) t.join();
++	g_threads.clear();
++	g_stop = false;
++	g_queue.clear();
++	g_images.clear();
++	g_patches.clear();
++	g_bytes = 0;
++	g_left = 0;
++	g_on = false;
++}
++}  // namespace
++
++// folder vazio = nao refaz imagens. words = pasta com os remendos (r_<chave>.png). Chamado antes de retro_load_game.
++AMATERASU_API void amaterasu_hd(const char *folder, const char *model, const char *words) {
++	Stop();
++	g_made = 0;
++	g_folder = folder ? folder : "";
++	std::error_code ec;
++	if (words && *words) {
++		for (fs::directory_iterator it(U8(words), ec), end; !ec && it != end; it.increment(ec)) {
++			const std::string n = it->path().filename().string();
++			unsigned long long k = 0;
++			unsigned h = 0;
++			if (n.size() != 30 || sscanf(n.c_str(), "r_%16llx%8x.png", &k, &h) != 2) continue;
++			std::ifstream f(it->path(), std::ios::binary);
++			std::vector<uint8_t> d((std::istreambuf_iterator<char>(f)), {});
++			unsigned char *px = nullptr;
++			int w = 0, hh = 0;
++			if (pngLoadPtr(d.data(), d.size(), &w, &hh, &px) != 1) continue;
++			Patch p;
++			p.w = w; p.h = hh;
++			p.px.assign(px, px + (size_t)w * hh * 4);
++			free(px);
++			g_patches[{k, h}] = std::move(p);
++		}
++	}
++	if (g_folder.empty() || !model || !pn_sr::load(model)) return;
++	fs::create_directories(U8(g_folder), ec);
++	g_on = true;
++	const int cores = (int)std::thread::hardware_concurrency(), n = std::clamp(cores / 3, 1, 6);
++	for (int i = 0; i < n; ++i) g_threads.emplace_back(Work);
++}
++AMATERASU_API void amaterasu_hd_stop() { Stop(); }
++AMATERASU_API void amaterasu_hd_count(int *made, int *left) { *made = g_made; *left = std::max(0, (int)g_left); }
++
++bool AmaterasuHdOn() { return g_on; }
++
++AmaterasuImage *AmaterasuHdFind(uint64_t key, uint32_t hash, int w, int h) {
++	if (!g_on) return nullptr;
++	std::lock_guard<std::mutex> l(g_lock);
++	auto &p = g_images[{key & 0xFFFFFFFFull, hash}];
++	if (!p) {
++		p = std::make_unique<AmaterasuImage>();
++		p->clut = key & 0xFFFFFFFFull;
++		p->hash = hash;
++		p->w = w;
++		p->h = h;
++	}
++	return p->w == w && p->h == h ? p.get() : nullptr;
++}
++bool AmaterasuHdNeedsPixels(const AmaterasuImage *i) {
++	std::lock_guard<std::mutex> l(g_lock);
++	return i->state == AmaterasuImage::WAITING && i->source.empty() && std::find(g_queue.begin(), g_queue.end(), i) == g_queue.end();
++}
++void AmaterasuHdRequest(AmaterasuImage *i, const uint32_t *rgba) {
++	{
++		std::lock_guard<std::mutex> l(g_lock);
++		i->source.assign((const uint8_t *)rgba, (const uint8_t *)rgba + (size_t)i->w * i->h * 4);
++		g_queue.push_front(i);  // o que acabou de aparecer na tela vem primeiro
++		++g_left;
++	}
++	g_wake.notify_one();
++}
++bool AmaterasuHdCopy(AmaterasuImage *i, uint8_t *out, int stride) {
++	std::lock_guard<std::mutex> l(g_lock);
++	if (i->state != AmaterasuImage::READY || i->pixels.empty()) return false;
++	i->used = ++g_clock;
++	const size_t row = (size_t)i->w * 16;
++	for (int y = 0; y < i->h * 4; ++y) memcpy(out + (size_t)stride * y, i->pixels.data() + row * y, row);
++	return true;
++}
++
++// A letra vem com 16 tons nas bordas: a curva e refeita por uma interpolacao cubica e cortada perto do meio-tom.
++void AmaterasuGlyph(const uint32_t *src, int w, int h, uint32_t *out, int stride, int f) {
++	uint32_t color = 0xFFFFFF;
++	for (int i = 0; i < w * h; ++i) if (src[i] >> 24 > 128) { color = src[i] & 0xFFFFFF; break; }
++	float k[16][4];
++	for (int i = 0; i < f; ++i) {  // B-spline misturada com Catmull-Rom: lisa sem perder o traco fino
++		const float t = ((float)i + 0.5f) / (float)f;  // posicao entre o ponto e o vizinho, contada do meio
++		const float s = t < 0.5f ? t + 0.5f : t - 0.5f;
++		const float b[4] = {(1 - s) * (1 - s) * (1 - s) / 6, (3 * s * s * s - 6 * s * s + 4) / 6, (-3 * s * s * s + 3 * s * s + 3 * s + 1) / 6, s * s * s / 6};
++		const float c[4] = {-0.5f * s + s * s - 0.5f * s * s * s, 1 - 2.5f * s * s + 1.5f * s * s * s, 0.5f * s + 2 * s * s - 1.5f * s * s * s, -0.5f * s * s + 0.5f * s * s * s};
++		for (int j = 0; j < 4; ++j) k[i][j] = 0.35f * b[j] + 0.65f * c[j];
++	}
++	const auto at = [&](int x, int y) { return x < 0 || y < 0 || x >= w || y >= h ? 0.0f : (float)(src[y * w + x] >> 24) / 255.0f; };
++	std::vector<float> line((size_t)w * f * h);
++	for (int y = 0; y < h; ++y) for (int x = 0; x < w * f; ++x) {
++		const int sub = x % f, base = x / f + (((float)sub + 0.5f) / (float)f < 0.5f ? -1 : 0);
++		float v = 0;
++		for (int j = 0; j < 4; ++j) v += k[sub][j] * at(base - 1 + j, y);
++		line[(size_t)y * w * f + x] = v;
++	}
++	const float sharp = 0.45f * (float)f;
++	for (int y = 0; y < h * f; ++y) {
++		uint32_t *o = (uint32_t *)((uint8_t *)out + (size_t)stride * y);
++		const int sub = y % f, base = y / f + (((float)sub + 0.5f) / (float)f < 0.5f ? -1 : 0);
++		for (int x = 0; x < w * f; ++x) {
++			float v = 0;
++			for (int j = 0; j < 4; ++j) { const int yy = base - 1 + j; if (yy >= 0 && yy < h) v += k[sub][j] * line[(size_t)yy * w * f + x]; }
++			v = std::clamp((v - 0.46f) * sharp + 0.5f, 0.0f, 1.0f);
++			o[x] = color | (uint32_t)std::lround(v * 255.0f) << 24;
++		}
++	}
++}
++
++void AmaterasuPatch(uint64_t key, uint32_t hash, uint8_t *rgba, int w, int h, int stride) {
++	if (g_patches.empty()) return;
++	const auto it = g_patches.find({key & 0xFFFFFFFFull, hash});
++	if (it == g_patches.end()) return;
++	const Patch &p = it->second;
++	for (int y = 0; y < h; ++y) {
++		const uint8_t *s = p.px.data() + (size_t)(y * p.h / h) * p.w * 4;
++		uint8_t *d = rgba + (size_t)stride * y;
++		for (int x = 0; x < w; ++x, d += 4) {
++			const uint8_t *q = s + (size_t)(x * p.w / w) * 4;
++			if (q[3] == 0) continue;              // fica a imagem
++			if (q[3] == 1) d[3] = 0;               // apaga
++			else memcpy(d, q, 4);
++		}
++	}
++}
++bool AmaterasuHasPatch(uint64_t key, uint32_t hash) { return g_patches.count({key & 0xFFFFFFFFull, hash}) != 0; }
+diff --git a/GPU/Common/AmaterasuHd.h b/GPU/Common/AmaterasuHd.h
+new file mode 100644
+index 0000000..7fd4448
+--- /dev/null
++++ b/GPU/Common/AmaterasuHd.h
+@@ -0,0 +1,27 @@
++#pragma once
++// Projeto Amaterasu: qualidade das texturas sem par no pacote HD.
++// - imagens: refeitas em 4x em segundo plano (AmaterasuSr) e guardadas na pasta do jogador;
++// - letras do jogo (uma textura pequena por letra): contorno nitido em 8x, na hora;
++// - remendos: palavras traduzidas pintadas por cima da imagem do jogo ou do pacote.
++#include <atomic>
++#include <cstdint>
++#include <vector>
++
++struct AmaterasuImage {
++	enum { WAITING, READY, FAILED };
++	std::atomic<int> state{WAITING};
++	uint64_t clut = 0;  // chave sem endereco
++	uint32_t hash = 0;
++	int w = 0, h = 0;
++	std::vector<uint8_t> source, pixels;  // pixels: RGBA 4x, so quando READY
++	std::atomic<uint64_t> used{0};
++};
++
++bool AmaterasuHdOn();
++AmaterasuImage *AmaterasuHdFind(uint64_t key, uint32_t hash, int w, int h);           // nullptr = desligado
++void AmaterasuHdRequest(AmaterasuImage *image, const uint32_t *rgba);                  // ainda sem os pontos: entrega e entra na fila
++bool AmaterasuHdNeedsPixels(const AmaterasuImage *image);
++bool AmaterasuHdCopy(AmaterasuImage *image, uint8_t *out, int stride);
++void AmaterasuGlyph(const uint32_t *src, int w, int h, uint32_t *out, int stride, int factor);
++void AmaterasuPatch(uint64_t key, uint32_t hash, uint8_t *rgba, int w, int h, int stride);  // w, h ja no tamanho final
++bool AmaterasuHasPatch(uint64_t key, uint32_t hash);
+diff --git a/GPU/Common/AmaterasuSr.cpp b/GPU/Common/AmaterasuSr.cpp
+new file mode 100644
+index 0000000..ffa80a6
+--- /dev/null
++++ b/GPU/Common/AmaterasuSr.cpp
+@@ -0,0 +1,167 @@
++// [Projeto N] Ver pn_sr.hpp. Rede: conv 3->64, 16 x conv 64->64 (com PReLU), conv 64->48, e o resultado somado a imagem repetida.
++#include "GPU/Common/AmaterasuSr.h"
++
++#include <immintrin.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <thread>
++
++namespace pn_sr {
++namespace {
++struct Layer { int in = 0, out = 0; std::vector<float> w, bias, slope; };  // w[vizinho 0..8][entrada][saida]
++std::vector<Layer> g_net;
++
++float half(std::uint16_t h) {
++    const std::uint32_t s = (h & 0x8000u) << 16, e = h >> 10 & 31u, m = h & 1023u;
++    if (!e) { const float f = std::ldexp(static_cast<float>(m), -24); return s ? -f : f; }
++    const std::uint32_t b = s | (e + 112u) << 23 | m << 13;
++    float f;
++    std::memcpy(&f, &b, 4);
++    return f;
++}
++
++// Uma linha de saida. a: imagem com margem de 1, canais juntos.
++__attribute__((target("avx2,fma"))) void row_fast(const Layer &l, const float *a, std::size_t stride, int w, float *o) {
++    const int in = l.in, out = l.out;
++    for (int x = 0; x < w; ++x, o += out) {
++        for (int base = 0; base < out; base += 64) {
++            const int n = std::min(8, (out - base + 7) / 8);
++            __m256 v[8];
++            for (int k = 0; k < n; ++k) v[k] = _mm256_loadu_ps(l.bias.data() + base + k * 8);
++            for (int q = 0; q < 9; ++q) {
++                const float *p = a + static_cast<std::size_t>(q / 3) * stride + static_cast<std::size_t>((x + q % 3) * in), *wt = l.w.data() + static_cast<std::size_t>(q * in * out + base);
++                for (int c = 0; c < in; ++c, wt += out) {
++                    const __m256 b = _mm256_broadcast_ss(p + c);
++                    if (n == 8) {
++                        v[0] = _mm256_fmadd_ps(b, _mm256_loadu_ps(wt), v[0]); v[1] = _mm256_fmadd_ps(b, _mm256_loadu_ps(wt + 8), v[1]);
++                        v[2] = _mm256_fmadd_ps(b, _mm256_loadu_ps(wt + 16), v[2]); v[3] = _mm256_fmadd_ps(b, _mm256_loadu_ps(wt + 24), v[3]);
++                        v[4] = _mm256_fmadd_ps(b, _mm256_loadu_ps(wt + 32), v[4]); v[5] = _mm256_fmadd_ps(b, _mm256_loadu_ps(wt + 40), v[5]);
++                        v[6] = _mm256_fmadd_ps(b, _mm256_loadu_ps(wt + 48), v[6]); v[7] = _mm256_fmadd_ps(b, _mm256_loadu_ps(wt + 56), v[7]);
++                    } else for (int k = 0; k < n; ++k) v[k] = _mm256_fmadd_ps(b, _mm256_loadu_ps(wt + k * 8), v[k]);
++                }
++            }
++            for (int k = 0; k < n; ++k) {
++                if (!l.slope.empty()) {
++                    const __m256 zero = _mm256_setzero_ps();
++                    v[k] = _mm256_fmadd_ps(_mm256_min_ps(v[k], zero), _mm256_loadu_ps(l.slope.data() + base + k * 8), _mm256_max_ps(v[k], zero));
++                }
++                _mm256_storeu_ps(o + base + k * 8, v[k]);
++            }
++        }
++    }
++}
++void row_plain(const Layer &l, const float *a, std::size_t stride, int w, float *o) {
++    const int in = l.in, out = l.out;
++    for (int x = 0; x < w; ++x, o += out) {
++        for (int k = 0; k < out; ++k) o[k] = l.bias[static_cast<std::size_t>(k)];
++        for (int q = 0; q < 9; ++q) {
++            const float *p = a + static_cast<std::size_t>(q / 3) * stride + static_cast<std::size_t>((x + q % 3) * in), *wt = l.w.data() + static_cast<std::size_t>(q * in * out);
++            for (int c = 0; c < in; ++c, wt += out) for (int k = 0; k < out; ++k) o[k] += p[c] * wt[k];
++        }
++        if (!l.slope.empty()) for (int k = 0; k < out; ++k) if (o[k] < 0.0f) o[k] *= l.slope[static_cast<std::size_t>(k)];
++    }
++}
++
++// rgb 0..1 com w*h*3; devolve 4w*4h*3
++std::vector<float> run(const std::vector<float> &rgb, int w, int h, int threads) {
++    static const bool fast = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
++    std::vector<float> cur, next(rgb);
++    int ch = 3;
++    const auto pad = [&](int c) {  // margem de 1 com zeros, como no treino
++        const std::size_t st = static_cast<std::size_t>(w + 2) * c;
++        cur.assign(st * (h + 2), 0.0f);
++        for (int y = 0; y < h; ++y) std::memcpy(cur.data() + st * (y + 1) + c, next.data() + static_cast<std::size_t>(y) * w * c, sizeof(float) * w * c);
++    };
++    for (const Layer &l : g_net) {
++        pad(ch);
++        next.assign(static_cast<std::size_t>(w) * h * l.out, 0.0f);
++        const std::size_t st = static_cast<std::size_t>(w + 2) * l.in;
++        std::atomic<int> line{0};
++        const auto job = [&] { for (int y; (y = line++) < h;) (fast ? row_fast : row_plain)(l, cur.data() + st * y, st, w, next.data() + static_cast<std::size_t>(y) * w * l.out); };
++        std::vector<std::thread> t;
++        for (int i = 1; i < threads; ++i) t.emplace_back(job);
++        job();
++        for (auto &x : t) x.join();
++        ch = l.out;
++    }
++    std::vector<float> out(static_cast<std::size_t>(w) * h * 48);
++    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) for (int j = 0; j < 4; ++j) for (int i = 0; i < 4; ++i) for (int c = 0; c < 3; ++c)
++        out[(static_cast<std::size_t>(y * 4 + j) * w * 4 + x * 4 + i) * 3 + c] = next[(static_cast<std::size_t>(y) * w + x) * 48 + c * 16 + j * 4 + i] + rgb[(static_cast<std::size_t>(y) * w + x) * 3 + c];
++    return out;
++}
++}  // namespace
++
++bool load(const std::string &file) {
++    if (!g_net.empty()) return true;
++    std::ifstream f(std::filesystem::u8path(file), std::ios::binary);
++    std::vector<char> raw((std::istreambuf_iterator<char>(f)), {});
++    const std::size_t want = 4 + 621424u * 2;
++    if (raw.size() != want || std::memcmp(raw.data(), "PNSR", 4) != 0) return false;
++    const auto *p = reinterpret_cast<const std::uint8_t *>(raw.data()) + 4;
++    const auto get = [&] { const float v = half(static_cast<std::uint16_t>(p[0] | p[1] << 8)); p += 2; return v; };
++    std::vector<Layer> net(18);
++    for (std::size_t i = 0; i < 18; ++i) {
++        Layer &l = net[i];
++        l.in = i ? 64 : 3;
++        l.out = i == 17 ? 48 : 64;
++        l.w.resize(static_cast<std::size_t>(9 * l.in * l.out));
++        l.bias.resize(static_cast<std::size_t>(l.out));
++        for (int o = 0; o < l.out; ++o) for (int c = 0; c < l.in; ++c) for (int q = 0; q < 9; ++q) l.w[static_cast<std::size_t>((q * l.in + c) * l.out + o)] = get();
++        for (float &v : l.bias) v = get();
++        if (i < 17) { l.slope.resize(64); for (float &v : l.slope) v = get(); }
++    }
++    g_net = std::move(net);
++    return true;
++}
++
++std::vector<std::uint8_t> upscale(const std::uint8_t *s, int w, int h, int threads) {
++    if (g_net.empty() || w < 1 || h < 1) return {};
++    const std::size_t n = static_cast<std::size_t>(w) * h;
++    // borda repetida em volta, para a margem de zeros nao escurecer as bordas
++    constexpr int kB = 6;
++    const int W = w + 2 * kB, H = h + 2 * kB;
++    // cor sob a transparencia: espalha a do vizinho, senao o contorno fica escuro
++    std::vector<std::uint8_t> c(s, s + n * 4);
++    std::vector<std::uint8_t> known(n);
++    bool alpha = false;
++    for (std::size_t i = 0; i < n; ++i) { known[i] = s[i * 4 + 3] > 8; alpha |= s[i * 4 + 3] != 255; }
++    if (alpha) for (int pass = 0; pass < 12; ++pass) {
++        std::vector<std::uint8_t> k2 = known;
++        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
++            const std::size_t i = static_cast<std::size_t>(y) * w + x;
++            if (known[i]) continue;
++            int sum[3] = {}, m = 0;
++            for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
++                const int X = x + dx, Y = y + dy;
++                if (X < 0 || Y < 0 || X >= w || Y >= h) continue;
++                const std::size_t j = static_cast<std::size_t>(Y) * w + X;
++                if (!known[j]) continue;
++                for (int q = 0; q < 3; ++q) sum[q] += c[j * 4 + q];
++                ++m;
++            }
++            if (m) { for (int q = 0; q < 3; ++q) c[i * 4 + q] = static_cast<std::uint8_t>(sum[q] / m); k2[i] = 1; }
++        }
++        known.swap(k2);
++    }
++    std::vector<float> rgb(static_cast<std::size_t>(W) * H * 3), a(alpha ? rgb.size() : 0);
++    for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
++        const std::size_t i = static_cast<std::size_t>(std::clamp(y - kB, 0, h - 1)) * w + std::clamp(x - kB, 0, w - 1), o = (static_cast<std::size_t>(y) * W + x) * 3;
++        for (int q = 0; q < 3; ++q) { rgb[o + q] = c[i * 4 + q] / 255.0f; if (alpha) a[o + q] = s[i * 4 + 3] / 255.0f; }
++    }
++    rgb = run(rgb, W, H, threads);
++    if (alpha) a = run(a, W, H, threads);
++    std::vector<std::uint8_t> out(n * 64);
++    const auto u8 = [](float v) { return static_cast<std::uint8_t>(std::clamp(std::lround(v * 255.0f), 0l, 255l)); };
++    for (int y = 0; y < h * 4; ++y) for (int x = 0; x < w * 4; ++x) {
++        const std::size_t i = (static_cast<std::size_t>(y + kB * 4) * W * 4 + x + kB * 4) * 3, o = (static_cast<std::size_t>(y) * w * 4 + x) * 4;
++        for (int q = 0; q < 3; ++q) out[o + q] = u8(rgb[i + q]);
++        out[o + 3] = alpha ? u8((a[i] + a[i + 1] + a[i + 2]) / 3.0f) : 255;
++    }
++    return out;
++}
++}  // namespace pn_sr
+diff --git a/GPU/Common/AmaterasuSr.h b/GPU/Common/AmaterasuSr.h
+new file mode 100644
+index 0000000..b9fdefa
+--- /dev/null
++++ b/GPU/Common/AmaterasuSr.h
+@@ -0,0 +1,10 @@
++// [Projeto N] Aumenta uma imagem 4 vezes com a rede "realesr-animevideov3" (Real-ESRGAN, BSD-3), direto no processador.
++// Serve para refazer em HD, no PC do jogador e a partir da ISO dele, as imagens que o pacote de texturas nao cobre.
++#pragma once
++#include <cstdint>
++#include <string>
++#include <vector>
++namespace pn_sr {
++bool load(const std::string &file);  // motor/heroes3/hd.modelo
++std::vector<std::uint8_t> upscale(const std::uint8_t *rgba, int w, int h, int threads);  // RGBA 4x; vazio = sem modelo
++}
+diff --git a/GPU/Common/TextureCacheCommon.cpp b/GPU/Common/TextureCacheCommon.cpp
+index 8adf87a..ca8ae6d 100644
+--- a/GPU/Common/TextureCacheCommon.cpp
++++ b/GPU/Common/TextureCacheCommon.cpp
+@@ -39,6 +39,7 @@
+ #include "GPU/Common/DrawEngineCommon.h"
+ #include "GPU/Common/FramebufferManagerCommon.h"
+ #include "GPU/Common/TextureCacheCommon.h"
++#include "GPU/Common/AmaterasuHd.h"
+ #include "GPU/Common/TextureDecoder.h"
+ #include "GPU/Common/GPUStateUtils.h"
+ #include "GPU/ge_constants.h"
+@@ -664,6 +665,11 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
+ 			reason = "scaling";
+ 		}
+ 
++		if (match && entry->hd && entry->hd->state == AmaterasuImage::READY && texelsScaledThisFrame_ < TEXCACHE_MAX_TEXELS_SCALED) {
++			match = false;
++			reason = "amaterasu";
++		}
++
+ 		if (match && (entry->status & TexStatus::TO_REPLACE)) {
+ 			int w0 = gstate.getTextureWidth(0);
+ 			int h0 = gstate.getTextureHeight(0);
+@@ -3297,6 +3303,43 @@ bool TextureCacheCommon::PrepareBuildTexture(BuildTexturePlan &plan, TexCacheEnt
+ 		plan.decodeToClut8 = false;
+ 	}
+ 
++	entry->hd = nullptr;
++	const bool paletted = entry->format == GE_TFMT_CLUT4 || entry->format == GE_TFMT_CLUT8;
++	if (canReplace && paletted && !plan.doReplace && !plan.isVideo && !plan.decodeToClut8 && plan.depth == 1 && AmaterasuHdOn() && !(entry->status & TexStatus::VIDEO)) {
++		bool glyph = plan.w <= 32 && plan.h <= 32 && entry->format == GE_TFMT_CLUT4;
++		if (glyph) {  // paleta de uma cor so, com varios tons de transparencia
++			const u32 *c = CurrentClutAsRGBA8888();
++			const u32 start = gstate.getClutIndexStartPos();
++			int tones = 0;
++			for (int i = 0; i < 16; ++i) {
++				const u32 v = c[start + i], a = v >> 24;
++				if (a > 8 && (v & 0xFFFFFF) != (c[start + 15] & 0xFFFFFF)) glyph = false;
++				if (a > 8 && a < 248) ++tones;
++			}
++			glyph = glyph && tones >= 4;
++		}
++		if (glyph) {
++			plan.glyph = true;
++			plan.scaleFactor = 8;
++			plan.levelsToLoad = plan.levelsToCreate = 1;
++			entry->status &= ~TexStatus::TO_SCALE;
++		} else if (plan.w >= 8 && plan.h >= 8 && !plan.replaced) {
++			AmaterasuImage *hd = AmaterasuHdFind(entry->CacheKey(), entry->fullhash, plan.w, plan.h);
++			if (hd && hd->state == AmaterasuImage::READY) {
++				plan.hd = hd;
++				plan.scaleFactor = 4;
++				plan.levelsToLoad = 1;
++				texelsScaledThisFrame_ += plan.w * plan.h;
++				entry->status &= ~TexStatus::TO_SCALE;
++				entry->status |= TexStatus::IS_SCALED_OR_REPLACED;
++			} else if (hd && hd->state == AmaterasuImage::WAITING) {
++				plan.hd = hd;
++				entry->hd = hd;  // troca quando ficar pronta
++				if (AmaterasuHasPatch(entry->CacheKey(), entry->fullhash)) plan.scaleFactor = 4;
++			}
++		}
++	}
++
+ 	// NOTE! Last chance to change scale factor here!
+ 
+ 	plan.saveTexture = false;
+@@ -3487,6 +3530,7 @@ void TextureCacheCommon::LoadTextureLevel(TexCacheEntry &entry, uint8_t *data, s
+ 			CopyIndexedReplacementLevel(plan.replaced, dstLevel, data, dataSize, stride);
+ 		} else {
+ 			plan.replaced->CopyLevelTo(dstLevel, data, dataSize, stride);
++			if (dstLevel == 0 && dstFmt == Draw::DataFormat::R8G8B8A8_UNORM) AmaterasuPatch(entry.CacheKey(), entry.fullhash, data, w, h, stride);
+ 		}
+ 		replacementTimeThisFrame_ += time_now_d() - replaceStart;
+ 	} else {
+@@ -3518,7 +3562,21 @@ void TextureCacheCommon::LoadTextureLevel(TexCacheEntry &entry, uint8_t *data, s
+ 		entry.SetAlphaStatus(alphaResult, srcLevel);
+ 
+ 		int scaledW = w, scaledH = h;
+-		if (plan.scaleFactor > 1) {
++		if (plan.hd && plan.scaleFactor > 1 && dstLevel == 0 && AmaterasuHdNeedsPixels(plan.hd)) {
++			AmaterasuHdRequest(plan.hd, pixelData);
++		} else if (plan.hd && plan.scaleFactor == 1 && dstLevel == 0 && dstFmt == Draw::DataFormat::R8G8B8A8_UNORM && AmaterasuHdNeedsPixels(plan.hd)) {
++			std::vector<u32> packed((size_t)w * h);
++			for (int y = 0; y < h; ++y) memcpy(packed.data() + (size_t)w * y, (const u8 *)pixelData + (size_t)decPitch * y, w * 4);
++			AmaterasuHdRequest(plan.hd, packed.data());
++		}
++		if (plan.glyph) {
++			AmaterasuGlyph(pixelData, w, h, (u32 *)data, stride, plan.scaleFactor);
++			scaledW = w * plan.scaleFactor;
++			scaledH = h * plan.scaleFactor;
++		} else if (plan.hd && plan.scaleFactor == 4 && plan.hd->state == AmaterasuImage::READY && AmaterasuHdCopy(plan.hd, data, stride)) {
++			scaledW = w * 4;
++			scaledH = h * 4;
++		} else if (plan.scaleFactor > 1) {
+ 			// Note that this updates w and h!
+ 			scaler_.ScaleAlways((u32 *)data, pixelData, w, h, &scaledW, &scaledH, plan.scaleFactor);
+ 			pixelData = (u32 *)data;
+@@ -3536,6 +3594,8 @@ void TextureCacheCommon::LoadTextureLevel(TexCacheEntry &entry, uint8_t *data, s
+ 			}
+ 		}
+ 
++		if (dstLevel == 0 && dstFmt == Draw::DataFormat::R8G8B8A8_UNORM && !plan.glyph && !(entry.status & TexStatus::CLUT8_INDEXED)) AmaterasuPatch(entry.CacheKey(), entry.fullhash, data, scaledW, scaledH, stride);
++
+ 		if (plan.saveTexture) {
+ 			ReplacedTextureDecodeInfo replacedInfo;
+ 			replacedInfo.cachekey = entry.CacheKey();
+diff --git a/GPU/Common/TextureCacheCommon.h b/GPU/Common/TextureCacheCommon.h
+index 72dab82..cb9763c 100644
+--- a/GPU/Common/TextureCacheCommon.h
++++ b/GPU/Common/TextureCacheCommon.h
+@@ -190,6 +190,7 @@ struct TexCacheEntry {
+ 		VulkanTexture *vkTex;
+ 	};
+ 	ReplacedTexture *replacedTexture;
++	struct AmaterasuImage *hd = nullptr;  // Amaterasu: imagem refeita em 4x
+ #ifdef _WIN32
+ 	void *textureView;  // Used by D3D11 only for the shader resource view. We could also just point to a struct of the two, similar to VulkanTexture.
+ #endif
+@@ -332,6 +333,9 @@ struct CLUTProperties {
+ class FramebufferManagerCommon;
+ 
+ struct BuildTexturePlan {
++	struct AmaterasuImage *hd = nullptr;
++	bool glyph = false;
++
+ 	// Inputs
+ 	bool hardwareScaling = false;
+ 	bool slowScaler = true;
+diff --git a/GPU/Common/TextureReplacer.cpp b/GPU/Common/TextureReplacer.cpp
+index cda03da..198530d 100644
+--- a/GPU/Common/TextureReplacer.cpp
++++ b/GPU/Common/TextureReplacer.cpp
+@@ -58,6 +58,24 @@ static bool basisu_initialized = false;
+ static void ScanForHashNamedFiles(VFSBackend *dir, std::map<ReplacementCacheKey, std::map<int, std::string>> *filenameMap);
+ static void ComputeAliasMap(std::unordered_map<ReplacementCacheKey, std::string> *aliases, const std::map<ReplacementCacheKey, std::map<int, std::string>> &filenameMap);
+ 
++// Projeto Amaterasu: pasta do pacote de texturas escolhida pelo anfitriao, e uma segunda pasta (palavras traduzidas) que vale antes dela.
++#ifdef _WIN32
++#define AMATERASU_API extern "C" __declspec(dllexport)
++#else
++#define AMATERASU_API extern "C" __attribute__((visibility("default")))
++#endif
++static std::string g_amaterasuPack, g_amaterasuWords;
++static std::atomic<int> g_amaterasuFound, g_amaterasuMissing;
++AMATERASU_API void amaterasu_textures(const char *pack, const char *words) {
++	g_amaterasuPack = pack ? pack : "";
++	g_amaterasuWords = words ? words : "";
++	g_amaterasuFound = g_amaterasuMissing = 0;
++}
++AMATERASU_API void amaterasu_textures_count(int *found, int *missing) {
++	*found = g_amaterasuFound;
++	*missing = g_amaterasuMissing;
++}
++
+ TextureReplacer::TextureReplacer(Draw::DrawContext *draw) {
+ 	if (!basisu_initialized) {
+ 		basist::basisu_transcoder_init();
+@@ -79,6 +97,7 @@ TextureReplacer::~TextureReplacer() {
+ 		delete iter.second;
+ 	}
+ 	delete vfs_;
++	delete wordsVfs_;
+ }
+ 
+ bool TextureReplacer::LoadPackForTesting(const Path &basePath, std::string *error, bool enableSaving) {
+@@ -97,7 +116,7 @@ void TextureReplacer::NotifyConfigChanged() {
+ 	replaceEnabled_ = g_Config.bReplaceTextures;
+ 	saveEnabled_ = g_Config.bSaveNewTextures;
+ 	if (replaceEnabled_ || saveEnabled_) {
+-		basePath_ = GetSysDirectory(DIRECTORY_TEXTURES) / gameID_;
++		basePath_ = g_amaterasuPack.empty() ? GetSysDirectory(DIRECTORY_TEXTURES) / gameID_ : Path(g_amaterasuPack);
+ 		replaceEnabled_ = replaceEnabled_ && File::IsDirectory(basePath_);
+ 		newTextureDir_ = basePath_ / NEW_TEXTURE_DIR;
+ 
+@@ -260,7 +279,8 @@ bool TextureReplacer::LoadIni(std::string *error, bool notify) {
+ 	// If we have stuff loaded from before, need to update the vfs pointers to avoid
+ 	// crash on exit. The actual problem is that we tend to call LoadIni a little too much...
+ 	for (auto &repl : levelCache_) {
+-		repl.second->vfs_ = vfs_;
++		if (startsWith(repl.first, "words/")) repl.second->vfs_ = wordsVfs_;
++		else repl.second->vfs_ = vfs_;
+ 	}
+ 
+ 	if (replaceEnabled_) {
+@@ -271,6 +291,14 @@ bool TextureReplacer::LoadIni(std::string *error, bool notify) {
+ 		}
+ 	}
+ 
++	if (!g_amaterasuWords.empty() && !wordsVfs_) {
++		std::map<ReplacementCacheKey, std::map<int, std::string>> names;
++		wordsVfs_ = new DirectoryReader(Path(g_amaterasuWords), true);
++		ScanForHashNamedFiles(wordsVfs_, &names);
++		ComputeAliasMap(&wordsAliases_, names);
++		INFO_LOG(Log::TexReplacement, "Amaterasu: %d words", (int)wordsAliases_.size());
++	}
++
+ 	// The ini doesn't have to exist for the texture directory or zip to be valid.
+ 	return true;
+ }
+@@ -749,6 +777,14 @@ ReplacedTexture *TextureReplacer::FindReplacement(ReplacementCacheKey replacemen
+ 	bool foundAlias = false;
+ 	bool ignored = false;
+ 	std::string hashfiles = LookupHashFile(lookupKey, &foundAlias, &ignored);
++	const auto word = wordsAliases_.find(lookupKey);
++	if (word != wordsAliases_.end()) {
++		hashfiles = word->second;
++		foundAlias = true;
++		ignored = false;
++	}
++	if (foundAlias) ++g_amaterasuFound;
++	else if (!ignored) ++g_amaterasuMissing;
+ 
+ 	// Early-out for ignored textures, let's not bother even starting a thread task.
+ 	if (ignored) {
+@@ -782,7 +818,7 @@ ReplacedTexture *TextureReplacer::FindReplacement(ReplacementCacheKey replacemen
+ 	_dbg_assert_(!hashfiles.empty());
+ 	// OK, we might already have a matching texture. Textures sharing files can still differ in how
+ 	// they're scaled and filtered, so those go in the level cache key too.
+-	std::string levelKey = StringFromFormat("%s#%dx%d>%dx%d#%d#%d", hashfiles.c_str(), desc.w, desc.h, desc.newW, desc.newH, (int)desc.forceFiltering, (int)indexedMode);
++	std::string levelKey = StringFromFormat("%s%s#%dx%d>%dx%d#%d#%d", word != wordsAliases_.end() ? "words/" : "", hashfiles.c_str(), desc.w, desc.h, desc.newW, desc.newH, (int)desc.forceFiltering, (int)indexedMode);
+ 	auto iter = levelCache_.find(levelKey);
+ 	if (iter != levelCache_.end()) {
+ 		// Insert an entry into the cache for faster lookup next time.
+@@ -797,7 +833,7 @@ ReplacedTexture *TextureReplacer::FindReplacement(ReplacementCacheKey replacemen
+ 	desc.basePath = basePath_;
+ 	desc.formatSupport = formatSupport_;
+ 
+-	ReplacedTexture *texture = new ReplacedTexture(vfs_, desc);
++	ReplacedTexture *texture = new ReplacedTexture(word != wordsAliases_.end() ? wordsVfs_ : vfs_, desc);
+ 
+ 	ReplacedTextureRef ref;
+ 	ref.hashfiles = levelKey;
+diff --git a/GPU/Common/TextureReplacer.h b/GPU/Common/TextureReplacer.h
+index ae00555..06af2bf 100644
+--- a/GPU/Common/TextureReplacer.h
++++ b/GPU/Common/TextureReplacer.h
+@@ -170,6 +170,8 @@ class TextureReplacer {
+ 
+ 	VFSBackend *vfs_ = nullptr;
+ 	bool vfsIsZip_ = false;
++	VFSBackend *wordsVfs_ = nullptr;  // Amaterasu
++	std::unordered_map<ReplacementCacheKey, std::string> wordsAliases_;
+ 
+ 	GPUFormatSupport formatSupport_{};
+ 
+diff --git a/Windows/git-version-gen.cmd b/Windows/git-version-gen.cmd
+old mode 100644
+new mode 100755
+diff --git a/libretro/CMakeLists.txt b/libretro/CMakeLists.txt
+index 6ec2070..fe99615 100644
+--- a/libretro/CMakeLists.txt
++++ b/libretro/CMakeLists.txt
+@@ -41,10 +41,15 @@ if(NOT MSVC)
+    if (APPLE OR IOS)
+    	target_link_libraries(ppsspp_libretro objc "-Wl,-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/libretro.osx.def")
+    else()
++   	if(NOT WIN32)
+    	target_link_libraries(ppsspp_libretro "-Wl,-Bsymbolic")
++   	endif()
+    endif()
+ endif()
+ target_link_libraries(ppsspp_libretro Core ${CMAKE_THREAD_LIBS_INIT})
++if(MINGW)
++	target_link_libraries(ppsspp_libretro winmm)
++endif()
+ if(ANDROID)
+ 	target_link_libraries(ppsspp_libretro log)
+ endif()

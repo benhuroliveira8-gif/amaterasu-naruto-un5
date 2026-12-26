@@ -58,7 +58,9 @@ add_library(ps2runtime STATIC
     runtime/src/gs/queue.cpp
     runtime/src/gs/raster.cpp
     runtime/src/pn_traducao.cpp
+    runtime/src/pn_salvar.cpp
     runtime/src/pn_estado.cpp
+    runtime/src/pn_arco.cpp
     runtime/src/iop/cpu.cpp
     runtime/src/iop/kernel.cpp
     runtime/src/iop/libs.cpp
@@ -128,7 +130,7 @@ option(PS2_HOST_OBJECTS "Build the game-independent objects and the Windows buil
 if(PS2_HOST_OBJECTS AND WIN32)
     enable_language(RC)
     find_package(SDL2 REQUIRED)
-    add_library(ps2host OBJECT host/main.cpp host/window.cpp host/pn_menu.cpp host/res/un5.rc
+    add_library(ps2host OBJECT host/main.cpp host/window.cpp host/pn_menu.cpp host/pn_capitulo.cpp host/pn_heroes.cpp host/pn_h3texto.cpp host/pn_ritmo.cpp host/pn_dialogo.cpp host/pn_ui.cpp host/res/un5.rc
         third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
         third_party/imgui/imgui_widgets.cpp third_party/imgui/backends/imgui_impl_sdl2.cpp
         third_party/imgui/backends/imgui_impl_wgpu.cpp)
@@ -195,7 +197,7 @@ if(PS2_GENERATED)
         target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
         target_link_libraries(ps2run PRIVATE SDL2::SDL2)
         # [Projeto N] menu de configuracoes (Dear ImGui, MIT) desenhado por cima da imagem pela WebGPU
-        target_sources(ps2run PRIVATE host/pn_menu.cpp
+        target_sources(ps2run PRIVATE host/pn_menu.cpp host/pn_capitulo.cpp host/pn_heroes.cpp host/pn_h3texto.cpp host/pn_ritmo.cpp host/pn_dialogo.cpp host/pn_ui.cpp
             third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
             third_party/imgui/imgui_widgets.cpp third_party/imgui/backends/imgui_impl_sdl2.cpp
             third_party/imgui/backends/imgui_impl_wgpu.cpp)

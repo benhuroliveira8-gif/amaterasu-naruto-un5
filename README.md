@@ -7,7 +7,7 @@ O código do jogo é traduzido para C++ e compilado, em vez de emulado.
 > Você precisa do seu próprio disco original, e a montagem é feita no seu computador.
 > Projeto sem fins lucrativos e sem ligação com os donos do jogo ou da marca.
 
-**English:** an unofficial fan-made Windows port of Naruto Shippuden: Ultimate Ninja 5. No game files included: open `Amaterasu.exe`, pick the unmodified `.iso` of your own European disc (SLES-55605), and it builds the game on your PC. Menus are in English and Portuguese. Bug reports in English are welcome.
+**English:** an unofficial fan-made Windows port of Naruto Shippuden: Ultimate Ninja 5. No game files included: open `Amaterasu.exe`, pick the unmodified `.iso` of your own European disc (SLES-55605), and it builds the game on your PC. The story can go on with your own copy of Ultimate Ninja Heroes 3 (PSP, ULES-01407), opened from the F1 menu. Menus are in English and Portuguese. Bug reports in English are welcome.
 
 > **Versão beta.** Pode ter defeitos, e nem toda cópia do disco foi testada. Se algo falhar, conte em *Issues*.
 
@@ -28,6 +28,13 @@ As mudanças de cada versão estão em [NOVIDADES.md](NOVIDADES.md).
 Aperte **F9** na hora e abra uma *issue* com a imagem da pasta `capturas` e o `logs/jogo.log`.
 **Não envie** `estado.bin`, a pasta `estados`, `motor/un5.exe`, ISO ou texturas: contêm partes do jogo e serão apagados.
 
+## Expansão: Ultimate Ninja Heroes 3
+A história do UN5 continua no Heroes 3, que abre dentro da mesma janela. Ele é opcional e também **não vem no pacote**: você precisa da ISO do seu próprio jogo de PSP europeu (ULES-01407).
+1. Com o UN5 aberto, aperte **F1** e entre em **Expansão Heroes 3**.
+2. Escolha a sua ISO e abra. O UN5 fica parado e volta de onde estava.
+
+A tradução para o português pode ser desligada na mesma página. O Heroes 3 roda com o PPSSPP, embutido no projeto.
+
 ## Como funciona a montagem
 O Amaterasu confere o disco, traduz o código do jogo (EE e VU1) para C++, compila com o clang que vem no Zig
 e junta com o motor já pronto. O arquivo `montador/vu1_receita.txt` só tem posições e tamanhos dentro do
@@ -42,6 +49,8 @@ O pacote é gerado no Linux com `scripts/pacote_windows.sh` (as dependências es
 - Tela 16:9 e ritmo de 60 ou 50 Hz
 - Menu de configurações no jogo (F1), em português ou inglês: gráficos, tela, áudio, controles e salvar
 - Interface na proporção certa em 16:9 (barras de vida, retratos, mapa e textos)
+- Expansão da história com o Heroes 3, traduzido e com texturas refeitas em alta resolução
+- "Carregar jogo" abre o último save, e o ponto de luz do mapa salva na hora (dá para desligar)
 - Salvar em qualquer ponto (F5 e F8), avanço rápido (Tab) e cópia automática do save
 - Botões na tela conforme o controle: PlayStation ou Xbox
 - Sombras definidas em alta resolução e filtro de TV antiga, opcionais
@@ -55,6 +64,8 @@ O pacote é gerado no Linux com `scripts/pacote_windows.sh` (as dependências es
 ## Créditos
 - Motor: [PS2 Web Recomp](https://github.com/snuri00/ps2-web-recomp), de Samir Nuri (MIT)
 - Tela 16:9: valor descoberto por ElHecht (coleção de patches do PCSX2)
-- Menu: Dear ImGui (MIT). Também usa xxHash (BSD-2), SMAA (MIT, Jorge Jimenez e outros), stb_image, SDL2 e wgpu-native
+- Menu: Dear ImGui (MIT). Também usa xxHash (BSD-2), SMAA (MIT, Jorge Jimenez e outros), stb_image, a rede do Real-ESRGAN (BSD-3), SDL2 e wgpu-native
+- Expansão Heroes 3: [PPSSPP](https://github.com/hrydgard/ppsspp), de Henrik Rydgård e outros (GPL 2.0 ou posterior; nossas mudanças e a receita estão em `third_party/ppsspp`)
+- Texturas HD do Heroes 3: [pacote de MESKH4H4](https://github.com/MESKH4H4/naruto-shippuden-ultimate-ninja-heroes-3), baixado da página dele
 - Compilador portátil: Zig (MIT), com clang/LLVM, libc++ e mingw-w64
 - Texturas HD: [pacote do yamijpg](https://gbatemp.net/threads/naruto-shippuden-ultimate-ninja-5-sles-55605-hd-texture-pack.683847/), baixado da página dele

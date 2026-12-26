@@ -11,6 +11,7 @@
 #define STBI_ONLY_PNG
 #define STBI_NO_STDIO_WCHAR
 #include "../../../third_party/stb/stb_image.h"  // stb_image, dominio publico / MIT, Sean Barrett
+char *pn_inflate(const char *data, int size, int *out) { return stbi_zlib_decode_noheader_malloc(data, size, out); }  // usado pelo pn_arco (free)
 
 #include <algorithm>
 #include <atomic>

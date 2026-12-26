@@ -431,7 +431,7 @@ void build(const std::string &iso, const std::string &textures, unsigned workers
         fs::create_directories(kWork / "gerado");
         std::ofstream(kWork / "entradas.txt").close();
         const std::string work = kWork.generic_string();
-        run_step("motor\\eerecomp.exe " + std::string(kElf) + " --entries " + work + "/entradas.txt --overlays " + work + "/cenas --text-hook 17D140:5 --text-hook 17D258:4 --text-hook 189640:5 --text-hook 18AF00:5 --text-hook 18B0C0:5 --text-hook 18B1B0:5 --text-hook 18B7F0:5 --text-hook 18C340:5 --text-hook 18CA40:5 --text-hook 18CAE0:5 --out " + work + "/gerado", T("A tradução", "Translating the game code"));
+        run_step("motor\\eerecomp.exe " + std::string(kElf) + " --entries " + work + "/entradas.txt --overlays " + work + "/cenas --text-hook 17D140:5 --text-hook 17D258:4 --text-hook 189640:5 --text-hook 18AF00:5 --text-hook 18B0C0:5 --text-hook 18B1B0:5 --text-hook 18B7F0:5 --text-hook 18C340:5 --text-hook 18CA40:5 --text-hook 18CAE0:5 --text-hook 1E9D20:64 --text-hook 7CE380:65 --out " + work + "/gerado", T("A tradução", "Translating the game code"));
         run_step("motor\\vurecomp.exe " + work + "/vu1 " + work + "/gerado", T("A tradução dos gráficos", "Translating the graphics programs"));
         std::ofstream(kWork / "traduzido.ok").close();
     }

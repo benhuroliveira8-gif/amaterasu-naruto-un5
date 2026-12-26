@@ -6,6 +6,9 @@ Texturas HD: pacote de yamijpg (baixado a parte)
 Menu: Dear ImGui, de Omar Cornut e colaboradores (MIT)
 xxHash, de Yann Collet (BSD-2). stb_image, de Sean Barrett (dominio publico/MIT)
 SDL2 (zlib). wgpu-native (MIT/Apache 2.0)
+Expansao Heroes 3: PPSSPP, de Henrik Rydgard e colaboradores (GPL 2.0 ou posterior; ver a pasta PPSSPP)
+Texturas HD do Heroes 3: pacote de MESKH4H4 (baixado a parte)
+Texturas refeitas: rede do Real-ESRGAN, de Xintao Wang e colaboradores (BSD-3)
 Compilador portatil: Zig (MIT), com clang/LLVM e libc++ (Apache 2.0 com excecao LLVM) e mingw-w64
 Traducao para o portugues: Projeto Amaterasu. Palavras desenhadas com fontes livres (licencas OFL e Apache 2.0): Amaranth, Arimo,
   Bangers, Caveat Brush, Fira Sans, Kaushan Script, Liberation Sans Narrow, Libre Bodoni, M PLUS Rounded, Old Standard TT,

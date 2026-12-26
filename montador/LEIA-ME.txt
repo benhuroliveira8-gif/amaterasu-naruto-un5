@@ -41,6 +41,17 @@ JOGO EM PORTUGUÊS
   Escolha ESPANHOL como idioma do jogo: a tradução entra no lugar dele.
   Para ligar ou desligar: menu F1, Gráficos, "Jogo em português".
 
+SALVAR NO JOGO
+  Pare em cima do ponto de luz do mapa e aperte X (Cruz): salva na hora.
+  "Carregar jogo" abre o último save. Para escolher os espaços como no PS2,
+  desligue "Salvar e carregar direto" no menu F1, Salvar.
+
+EXPANSÃO HEROES 3 (opcional)
+  A história continua no Ultimate Ninja Heroes 3, do seu próprio jogo de PSP
+  europeu (ULES-01407), que não vem neste pacote.
+  Com o jogo aberto: F1, "Expansão Heroes 3", escolha a sua ISO e abra.
+  A tradução para o português pode ser desligada na mesma página.
+
 TEXTURAS HD (opcional): pacote do yamijpg
   Todo o crédito das texturas HD é do yamijpg. Elas são baixadas da página dele:
   https://gbatemp.net/threads/naruto-shippuden-ultimate-ninja-5-sles-55605-hd-texture-pack.683847/

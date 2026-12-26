@@ -17,7 +17,9 @@
 #include "ps2/state.hpp"
 #include "ps2/state_request.hpp"
 #include "pn_estado.hpp"
+#include "pn_arco.hpp"
 #include "ps2/system.hpp"
+#include "ps2/salvar.hpp"
 #include "ps2/video.hpp"
 
 #ifdef __EMSCRIPTEN__
@@ -227,7 +229,9 @@ void vblank() {
     pn_busca_tempo();
     time_frames();
     apply_presses();
+    salvar::tick();
     apply_patches(false);
+    pn_arco::on_vblank();  // [Projeto N]
     if (g_options.on_vblank) g_options.on_vblank();
     iop::sio2::flush_cards();
     if (g_options.trace_iop_modules && g_frames % 25 == 0) std::fprintf(stderr, "[frame] %llu prims %llu\n", static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(gs::primitives_drawn()));
@@ -445,7 +449,7 @@ bool load_state(const std::string &path) {
         // guarda o ponto atual, para o "desfazer" do menu
         const std::size_t slash = path.find_last_of("/\\");
         const std::string undo = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "desfazer.sav";
-        if (undo != path && g_frames > 0) save_state(undo);
+        if (undo != path && g_frames > 0 && path.find("capitulo_") == std::string::npos) save_state(undo);  // o capitulo extra nao gasta o "desfazer"
         const bool pal = g_options.pal;
         if (!load_state(raw.data(), raw.size())) return false;
         g_options.pal = pal;  // o ritmo e o do menu, nao o de quando salvou
@@ -569,6 +573,10 @@ void boot(std::uint32_t entry, const std::vector<std::string> &args) {
     kernel::reset();
     if (!g_options.disc_path.empty() && !disc::open(g_options.disc_path))
         std::fprintf(stderr, "[ee] cannot open disc image %s\n", g_options.disc_path.c_str());
+    {  // [Projeto N] capitulo extra: arco.pn ao lado do jogo (feito a partir do disco de PSP do jogador)
+        const char *arco = std::getenv("PN_ARCO");
+        if (pn_arco::load(arco ? arco : "arco.pn")) g_options.interpret = true;  // o construtor dos personagens novos nao esta no codigo traduzido
+    }
     iop::set_trace(g_options.trace_iop_modules, g_options.trace_iop_hle);
     iop::reset();
     std::vector<std::string> guest_args = args;

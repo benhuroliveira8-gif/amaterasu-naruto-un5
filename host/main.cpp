@@ -1,5 +1,6 @@
 #define SDL_MAIN_HANDLED  // [Projeto N] main proprio (sem o SDL_main/WinMain do SDL)
 #include "ps2/system.hpp"
+#include "ps2/state_request.hpp"
 #include "versao.hpp"
 
 #ifdef PS2_WINDOW
@@ -233,6 +234,7 @@ int main(int argc, char **argv) {
         ps2::boot(entry, args);
         if (!load_path.empty()) {
             if (!ps2::load_state(load_path)) return 1;
+            if (const char *k = std::getenv("PN_CARTAO"); k && *k) ps2::reload_memory_card();  // teste: usa o cartao da linha de comando, nao o do ponto salvo
             // frames given along with a snapshot count on from the frame it was taken at
             const std::uint64_t from = ps2::frame_count();
             if (ps2::g_options.max_frames) ps2::g_options.max_frames += from;

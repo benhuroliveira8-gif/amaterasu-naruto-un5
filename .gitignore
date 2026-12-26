@@ -39,3 +39,4 @@ traducao/faltando.txt
 estados/
 copias/
 !traducao/palavras/*.png
+!traducao/heroes3/*.png

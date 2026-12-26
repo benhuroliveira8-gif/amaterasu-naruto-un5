@@ -1,8 +1,10 @@
 #include "ps2/disc.hpp"
+#include "pn_arco.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 
@@ -109,9 +111,13 @@ bool is_open() { return static_cast<bool>(g_reader); }
 
 bool read(std::uint32_t sector, std::uint32_t count, void *out) {
     if (!g_reader) return false;
+    static const bool log = std::getenv("PN_DISCO_LOG") != nullptr;  // [Projeto N]
+    if (log) std::fprintf(stderr, "[lido] %u %u\n", sector, count);
+    if (pn_arco::read(sector, count, out)) return true;  // [Projeto N] arquivos do conteudo extra
     const std::size_t want = static_cast<std::size_t>(count) * kSector;
     const std::size_t got = g_reader(static_cast<std::uint64_t>(sector) * kSector, out, want);
     if (got < want) std::memset(static_cast<std::uint8_t *>(out) + got, 0, want - got);
+    pn_arco::overlay(sector, count, out);  // [Projeto N]
     return got > 0 || !count;
 }
 

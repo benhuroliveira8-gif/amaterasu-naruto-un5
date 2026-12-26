@@ -38,6 +38,7 @@ struct Config {
     bool hud_ratio = true;       // interface na proporcao certa em 16:9
     int buttons = 0;             // botoes na tela: 0 = conforme o controle, 1 = PlayStation, 2 = Xbox
     int language = 0;       // menu: 0 = o do Windows, 1 = portugues, 2 = ingles
+    bool direct_save = true;     // carregar o ultimo save e salvar no ponto do mapa sem perguntas
     int fast_speed = 3;     // avanco rapido: 2x a 5x
     bool fast_toggle = false;
     int slot = 1;           // espaco de "salvar em qualquer ponto"

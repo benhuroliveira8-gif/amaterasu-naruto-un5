@@ -55,6 +55,7 @@ struct Card {
     std::uint8_t term = 0x55;
     bool dirty = false;
     std::uint32_t quiet = 0;
+    std::uint32_t out = 0;  // [Amaterasu] quantos comandos o cartao ainda fica "fora" do encaixe
 };
 
 std::uint32_t g_send3[16];
@@ -189,6 +190,12 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
         no_device();
         return;
     }
+    if (c.out) {
+        --c.out;
+        c.term = 0x55;
+        no_device();
+        return;
+    }
     const std::size_t n = out_size;
     auto put = [&](std::size_t i, std::uint8_t v) {
         if (i < n) g_out[at + i] = v;
@@ -200,7 +207,7 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
     };
     const std::uint8_t cmd = in[1];
     static const bool trace = std::getenv("PS2_TRACE_MC") != nullptr;
-    if (trace) std::fprintf(stderr, "[mc] cmd %02X in %zu out %zu page %zu\n", cmd, in.size(), n, c.address / kPageBytes);
+    if (trace) std::fprintf(stderr, "[mc] cmd %02X in %zu out %zu page %zu term %02X\n", cmd, in.size(), n, c.address / kPageBytes, c.term);
     switch (cmd) {
     case 0x21: case 0x22: case 0x23: {
         const std::uint32_t page = in.size() > 5 ? static_cast<std::uint32_t>(in[2] | (in[3] << 8) | (in[4] << 16) | (in[5] << 24)) : 0u;
@@ -362,7 +369,7 @@ std::uint64_t card_print() {
 }
 // O jogo guarda na memoria a lista de arquivos do cartao. Se o cartao mudou desde entao, finge que ele foi trocado,
 // para o jogo ler tudo de novo em vez de gravar por cima com a lista antiga.
-void card_swapped() { g_card.term = 0x55; }
+void card_swapped() { g_card.out = 16; }
 void reload_card() {  // copia de seguranca restaurada pelo menu
     g_card.present = false;
     g_card.dirty = false;

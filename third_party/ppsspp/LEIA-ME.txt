@@ -1,0 +1,9 @@
+O Heroes 3 roda com o PPSSPP (https://www.ppsspp.org), de Henrik Rydgard e colaboradores,
+licenca GPL 2.0 ou posterior (LICENSE.TXT).
+Versao usada: v2.0.2, https://github.com/hrydgard/ppsspp
+Mudancas nossas (amaterasu.patch): compilar com o mingw, trocar textos do disco pela traducao e refazer em alta
+resolucao as texturas sem versao em HD (rede em third_party/realesrgan).
+Para compilar igual: scripts/ppsspp_windows.sh
+
+Heroes 3 runs on PPSSPP v2.0.2 (GPL 2.0 or later). Our changes (amaterasu.patch): building with
+mingw, swapping disc text for the translation, and upscaling the textures that have no HD version. Rebuild with scripts/ppsspp_windows.sh

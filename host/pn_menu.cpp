@@ -1,7 +1,12 @@
 // [Projeto N] Menu de configuracoes dentro do jogo. Ver pn_menu.hpp.
 #include "pn_menu.hpp"
+#include "pn_capitulo.hpp"
+#include "pn_heroes.hpp"
+#include "pn_dialogo.hpp"
+#include "pn_ui.hpp"
 #include "versao.hpp"
 
+#include "ps2/salvar.hpp"
 #include "ps2/traducao.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/state_request.hpp"
@@ -33,6 +38,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -83,11 +89,10 @@ std::atomic<bool> g_open{false};
 bool g_imgui = false, g_imgui_gpu = false;
 ImFont *g_font = nullptr, *g_font_bold = nullptr;
 float g_scale = 0.0f;
-ImGuiStyle g_base_style;
 Uint32 g_toast_until = 0;
 std::string g_toast;
 bool g_confirm_quit = false;
-Uint32 g_last_again = 0;
+Uint32 g_last_again = 0, g_opened_at = 0;
 
 // mudancas que mexem no jogo: feitas na thread do EE (pn_menu::on_ee_vblank)
 std::mutex g_pending_mutex;
@@ -226,6 +231,13 @@ void toast(const std::string &text, Uint32 ms = 2000) {
 
 // F9 / botao do menu: registradores de video no log + captura da imagem do jogo (pasta capturas)
 void mark_problem() {
+    if (pn_heroes::active()) {  // no Heroes 3 so ha a imagem para guardar
+        std::error_code ec;
+        std::filesystem::create_directories("capturas", ec);
+        const std::string name = "capturas/heroes3_" + std::to_string(static_cast<long long>(std::time(nullptr))) + ".bmp";
+        toast(pn_heroes::photo(name) ? T("Foto do Heroes 3 salva na pasta capturas", "Heroes 3 picture saved in the \"capturas\" folder") : T("Não consegui salvar a foto", "Could not save the picture"), 3000);
+        return;
+    }
     std::fprintf(stderr, "[pn-marca] marcado pelo jogador (F9/menu)\n");
     std::fflush(stderr);
     ps2::gs::pn_mark();
@@ -339,7 +351,7 @@ bool g_want_display = false, g_want_resize = false, g_want_vsync = false;
 std::atomic<bool> g_restart{false};
 
 // nomes como 0123456789abcdef-00005a53.png (o hash da textura vem primeiro)
-[[maybe_unused]] bool is_texture_pack(const std::string &dir) {
+bool is_texture_pack(const std::string &dir) {
     std::error_code ec;
     int found = 0;
     for (std::filesystem::recursive_directory_iterator it(dir, ec), end; !ec && it != end && found < 20; it.increment(ec)) {
@@ -447,6 +459,7 @@ void load() {
     flag("ritmo_60hz", g_cfg.hz60);
     if (!kv.count("textos_ptbr")) g_cfg.ptbr = !english();  // primeira vez: ligado no Windows em portugues
     flag("textos_ptbr", g_cfg.ptbr);
+    flag("salvar_direto", g_cfg.direct_save);
     num("suavizacao", g_cfg.edge_aa, 0, 2);
     num("filtro_tv", g_cfg.crt, 0, 2);
     flag("sombras_definidas", g_cfg.sharp_shadows);
@@ -500,6 +513,7 @@ void save() {
     f << "tela_16x9=" << g_cfg.widescreen << "\n";
     f << "ritmo_60hz=" << g_cfg.hz60 << "\n";
     f << "textos_ptbr=" << g_cfg.ptbr << "\n";
+    f << "salvar_direto=" << g_cfg.direct_save << "\n";
     f << "suavizacao=" << g_cfg.edge_aa << "\n";
     f << "filtro_tv=" << g_cfg.crt << "\n";
     f << "sombras_definidas=" << g_cfg.sharp_shadows << "\n";
@@ -548,43 +562,30 @@ void save() {
     }
 }
 
-#ifdef _WIN32
 // Janela do Windows para mostrar onde esta o pacote. So aceita uma pasta que tenha texturas com nome do PCSX2.
 void choose_pack() {
-    HWND owner = nullptr;
-    SDL_SysWMinfo info;
-    SDL_VERSION(&info.version);
-    if (g_window && SDL_GetWindowWMInfo(g_window, &info)) owner = info.info.win.window;
-    BROWSEINFOW browse{};
-    browse.hwndOwner = owner;
-    browse.lpszTitle = L"Escolha a pasta do pacote de texturas HD (j\u00e1 extra\u00edda)";
-    browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON;
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    LPITEMIDLIST item = SHBrowseForFolderW(&browse);
-    char path[MAX_PATH] = "";
-    const bool ok = item && SHGetPathFromIDListA(item, path);
-    if (item) CoTaskMemFree(item);
-    if (!ok) return;
-    if (!is_texture_pack(path)) {
-        toast(T("Essa pasta não tem texturas no formato do PCSX2", "That folder has no textures in the PCSX2 format"), 5000);
-        return;
-    }
-    g_cfg.pack = path;
-    g_cfg.hd = true;
-    g_pack_found = true;
-    save();
-    toast(T("Texturas HD escolhidas", "HD textures selected"), 4000);
+    pn_dialogo::folder(g_window, english() ? L"HD texture pack folder (already extracted)" : L"Pasta do pacote de texturas HD (j\u00e1 extra\u00edda)", [](const std::filesystem::path &p) {
+        if (p.empty()) return;
+        std::string path;
+        try { path = p.string(); } catch (const std::exception &) {}  // nome com letras fora da pagina de codigo do Windows
+        if (path.empty() || !is_texture_pack(path)) {
+            toast(T("Essa pasta não tem texturas no formato do PCSX2", "That folder has no textures in the PCSX2 format"), 5000);
+            return;
+        }
+        g_cfg.pack = path;
+        g_cfg.hd = true;
+        g_pack_found = true;
+        save();
+        toast(T("Texturas HD escolhidas", "HD textures selected"), 4000);
+    });
 }
-#endif
 
 void run_deferred() {
     state_messages();
-#ifdef _WIN32
     if (g_want_pack) {
         g_want_pack = false;
         choose_pack();
     }
-#endif
     if (g_want_display) {
         const bool resize = g_want_resize;
         g_want_display = g_want_resize = false;
@@ -659,6 +660,7 @@ void apply_startup(bool rate_from_args, bool patches_from_args) {
     g_phrases = ps2::traducao::load("traducao/pt-br.txt");
     if (std::filesystem::exists("traducao/anotar.txt", ec)) ps2::traducao::collect_missing("traducao/faltando.txt");
     ps2::traducao::set_enabled(g_phrases && g_cfg.ptbr);
+    ps2::salvar::set_enabled(g_cfg.direct_save);
     if (!rate_from_args) {
         ps2::g_options.pal = !g_cfg.hz60;
         ps2::g_options.rate_forced = true;
@@ -811,11 +813,13 @@ void poll_hotkeys(SDL_GameController *first, SDL_GameController *second) {
             else if (g_cfg.fast_toggle) { if (pressed) g_fast = !g_fast.load(); }
             else g_fast = down;
         } else if (pressed) {
-            state_op(a == kLoadState, slot_path(g_cfg.slot));
+            if (pn_heroes::active()) pn_heroes::state(a == kLoadState, g_cfg.slot);
+            else if (pn_capitulo::running()) toast(T("No capítulo extra o avanço já é guardado sozinho", "The extra chapter keeps your progress by itself"));
+            else state_op(a == kLoadState, slot_path(g_cfg.slot));
         }
     }
 }
-int fast_speed() { return g_fast.load(std::memory_order_relaxed) ? g_cfg.fast_speed : 1; }
+int fast_speed() { return pn_capitulo::navigating() ? 5 : g_fast.load(std::memory_order_relaxed) ? g_cfg.fast_speed : 1; }
 
 std::uint16_t key_bits(int scancode) {
     std::uint16_t bits = 0;
@@ -834,12 +838,13 @@ std::uint16_t pad_bits(int button) {
 // ---------------- menu ----------------
 
 bool is_open() { return g_open.load(); }
-bool paused() { return g_open.load(); }
+bool paused() { return g_open.load() || pn_capitulo::scene() || pn_heroes::active(); }
 
 void toggle() {
     if (g_launcher) return;
     const bool now = !g_open.load();
     g_open.store(now);
+    if (now) g_opened_at = SDL_GetTicks();
     g_capture = Capture::none;
     g_confirm_quit = false;
     if (g_audio && *g_audio) SDL_PauseAudioDevice(*g_audio, now ? 1 : 0);
@@ -848,7 +853,10 @@ void toggle() {
 }
 
 void apply_pending();
-void on_ee_vblank() { apply_pending(); }
+void on_ee_vblank() {
+    apply_pending();
+    if (!g_open.load()) pn_capitulo::on_vblank();
+}
 void apply_pending() {
     std::lock_guard<std::mutex> lock(g_pending_mutex);
     if (g_pending_wide) {
@@ -866,341 +874,305 @@ void apply_pending() {
     if (g_pending_audio) {
         g_pending_audio = false;
         reopen_audio();
+        pn_heroes::sound_changed();
     }
 }
 
 namespace {
 
-void setup_style(float scale) {
-    ImGuiStyle &st = ImGui::GetStyle();
-    st = g_base_style;
-    st.ScaleAllSizes(scale);
-    st.FontScaleMain = scale;
-}
-
-void make_base_style() {
-    ImGui::StyleColorsDark();
-    ImGuiStyle &st = ImGui::GetStyle();
-    st.WindowRounding = 10.0f;
-    st.ChildRounding = 8.0f;
-    st.FrameRounding = 6.0f;
-    st.PopupRounding = 6.0f;
-    st.GrabRounding = 6.0f;
-    st.TabRounding = 6.0f;
-    st.WindowPadding = ImVec2(18, 16);
-    st.FramePadding = ImVec2(10, 6);
-    st.ItemSpacing = ImVec2(10, 9);
-    st.WindowBorderSize = 1.0f;
-    st.FontSizeBase = 20.0f;
-    const ImVec4 orange(0.96f, 0.52f, 0.13f, 1.0f), orange_dim(0.80f, 0.40f, 0.08f, 1.0f);
-    ImVec4 *c = st.Colors;
-    c[ImGuiCol_WindowBg] = ImVec4(0.09f, 0.09f, 0.11f, 0.97f);
-    c[ImGuiCol_ChildBg] = ImVec4(0.12f, 0.12f, 0.14f, 1.0f);
-    c[ImGuiCol_PopupBg] = ImVec4(0.11f, 0.11f, 0.13f, 0.99f);
-    c[ImGuiCol_Border] = ImVec4(0.30f, 0.30f, 0.34f, 0.8f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.17f, 0.17f, 0.20f, 1.0f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.24f, 0.22f, 0.22f, 1.0f);
-    c[ImGuiCol_FrameBgActive] = ImVec4(0.30f, 0.24f, 0.20f, 1.0f);
-    c[ImGuiCol_TitleBgActive] = ImVec4(0.12f, 0.12f, 0.14f, 1.0f);
-    c[ImGuiCol_CheckMark] = orange;
-    c[ImGuiCol_SliderGrab] = orange_dim;
-    c[ImGuiCol_SliderGrabActive] = orange;
-    c[ImGuiCol_Button] = ImVec4(0.20f, 0.20f, 0.23f, 1.0f);
-    c[ImGuiCol_ButtonHovered] = orange_dim;
-    c[ImGuiCol_ButtonActive] = orange;
-    c[ImGuiCol_Header] = ImVec4(0.24f, 0.20f, 0.17f, 1.0f);
-    c[ImGuiCol_HeaderHovered] = orange_dim;
-    c[ImGuiCol_HeaderActive] = orange;
-    c[ImGuiCol_Tab] = ImVec4(0.15f, 0.15f, 0.17f, 1.0f);
-    c[ImGuiCol_TabHovered] = orange_dim;
-    c[ImGuiCol_TabSelected] = ImVec4(0.86f, 0.44f, 0.10f, 1.0f);
-    c[ImGuiCol_TabSelectedOverline] = orange;
-    c[ImGuiCol_NavCursor] = orange;
-    c[ImGuiCol_Separator] = ImVec4(0.28f, 0.28f, 0.32f, 1.0f);
-    c[ImGuiCol_TableRowBgAlt] = ImVec4(1.0f, 1.0f, 1.0f, 0.03f);
-    g_base_style = st;
-}
+using pn_ui::Kind;
+using pn_ui::Row;
 
 void restart_note(bool changed) {
-    if (!changed || g_launcher) return;
-    ImGui::SameLine();
-    ImGui::TextColored(ImVec4(0.98f, 0.70f, 0.30f, 1.0f), "%s", T("(vale ao reiniciar o jogo)", "(applies after restarting the game)"));
+    if (changed && !g_launcher) pn_ui::text(T("Vale ao reiniciar o jogo", "Applies after restarting the game"), 14.0f, pn_ui::kAccent);
 }
 
-void hint(const char *text) {
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.62f, 0.62f, 0.66f, 1.0f));
-    ImGui::TextWrapped("%s", text);
-    ImGui::PopStyleColor();
+void quit_program(bool restart) {
+    save();
+    if (restart) g_restart = true;
+    SDL_Event quit{};
+    quit.type = SDL_QUIT;
+    SDL_PushEvent(&quit);
 }
 
-bool begin_rows(const char *id) {
-    if (!ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) return false;
-    ImGui::TableSetupColumn("nome", ImGuiTableColumnFlags_WidthStretch, 0.42f);
-    ImGui::TableSetupColumn("valor", ImGuiTableColumnFlags_WidthStretch, 0.58f);
-    return true;
+// Pergunta no meio da tela. true = confirmou
+bool confirm(const char *id, const char *title, const char *body, const char *yes) {
+    bool result = false;
+    const std::string name = std::string(title) + "###" + id;
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(420.0f * g_scale, 0), ImVec2(560.0f * g_scale, FLT_MAX));
+    if (ImGui::BeginPopupModal(name.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+        ImGui::PushTextWrapPos(520.0f * g_scale);
+        ImGui::TextUnformatted(body);
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (pn_ui::button(yes, Kind::primary)) { result = true; ImGui::CloseCurrentPopup(); }
+        ImGui::SameLine();
+        if (pn_ui::button(T("Cancelar", "Cancel")) || ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    return result;
 }
 
-void row(const char *label) {
-    ImGui::TableNextRow();
-    ImGui::TableSetColumnIndex(0);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(label);
-    ImGui::TableSetColumnIndex(1);
-    ImGui::SetNextItemWidth(-FLT_MIN);
+enum Page { kHome, kHeroes, kGraphics, kDisplay, kAudio, kControls, kSaves, kAbout, kPages };
+int g_page = kHome, g_page_wanted = -1, g_focus = -1;
+
+void hd_toggle() {
+    if (g_hd_available) {
+        Row r(T("Texturas HD", "HD textures"), T("F4 liga e desliga durante o jogo", "F4 toggles them while playing"));
+        if (pn_ui::toggle("hd", &g_cfg.hd)) { pn_hd::set_live(g_cfg.hd); g_step = 6; }
+    } else {
+        Row r(T("Texturas HD", "HD textures"), g_pack_found ? T("Reinicie o jogo para carregar", "Restart the game to load them") : T("Pacote não encontrado", "Pack not found"));
+        ImGui::BeginDisabled();
+        bool off = false;
+        pn_ui::toggle("hd", &off);
+        ImGui::EndDisabled();
+    }
+}
+void portuguese_toggle() {
+    Row r(T("UN5 em português", "UN5 in Portuguese"), g_phrases ? T("Deixe o idioma do jogo em ESPANHOL", "Set the game's language to SPANISH") : T("Falta o arquivo traducao/pt-br.txt", "Missing file traducao/pt-br.txt"));
+    ImGui::BeginDisabled(!g_phrases);
+    if (pn_ui::toggle("ptbr", &g_cfg.ptbr)) ps2::traducao::set_enabled(g_cfg.ptbr);
+    ImGui::EndDisabled();
 }
 
-void tab_graphics() {
-    if (begin_rows("##graficos")) {
-        row(T("Resolução interna", "Internal resolution"));
-        // altura da imagem do jogo: 448 linhas x escala; escolha a que passa da altura do seu monitor
-        const char *scales[] = {T("1x  -  448p (como no PS2)", "1x  -  448p (same as PS2)"), "2x  -  896p (HD 720p)", "3x  -  1344p (Full HD 1080p)", "4x  -  1792p (2K / 1440p)", "5x  -  2240p (4K / 2160p)"};
+// Cartao grande da pagina inicial. O desenho do fundo e nosso (faixas), nada do jogo.
+void game_card(const char *id, float width, float height, ImU32 color, const char *over, const char *title, const char *body, const std::function<void()> &buttons) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f * g_scale, 20.0f * g_scale));
+    ImGui::BeginChild(id, ImVec2(width, height), ImGuiChildFlags_Borders | ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar();
+    ImDrawList *d = ImGui::GetWindowDrawList();
+    const ImVec2 a = ImGui::GetWindowPos(), b(a.x + width, a.y + height);
+    const auto tint = [&](float k) { ImVec4 v = ImGui::ColorConvertU32ToFloat4(color); v.w = k; return ImGui::GetColorU32(v); };
+    d->PushClipRect(ImVec2(a.x + 1, a.y + 1), ImVec2(b.x - 1, b.y - 1), true);
+    const int first = d->VtxBuffer.Size;
+    d->AddRectFilled(ImVec2(a.x + 1, a.y + 1), ImVec2(b.x - 1, b.y - 1), tint(0.30f), ImGui::GetStyle().ChildRounding);
+    for (int i = first; i < d->VtxBuffer.Size; ++i) {  // mais forte no canto de baixo, a direita
+        ImDrawVert &v = d->VtxBuffer[i];
+        const float t = std::clamp(((v.pos.x - a.x) / width + (v.pos.y - a.y) / height) * 0.5f, 0.0f, 1.0f), alpha = static_cast<float>(v.col >> IM_COL32_A_SHIFT) * (0.08f + 0.92f * t * t);
+        v.col = (v.col & ~IM_COL32_A_MASK) | (static_cast<ImU32>(alpha) << IM_COL32_A_SHIFT);
+    }
+    for (int i = 0; i < 4; ++i) {
+        const float x = b.x - (0.13f + 0.13f * static_cast<float>(i)) * width, t = (26.0f - 5.0f * static_cast<float>(i)) * g_scale, lean = height * 0.45f;
+        d->AddQuadFilled(ImVec2(x, a.y), ImVec2(x + t, a.y), ImVec2(x + t - lean, b.y), ImVec2(x - lean, b.y), tint(0.10f - 0.02f * static_cast<float>(i)));
+    }
+    d->PopClipRect();
+    pn_ui::chip(over, color);
+    pn_ui::text(title, 25.0f, pn_ui::kText, true);
+    pn_ui::text(body, 15.5f, IM_COL32(196, 201, 214, 255));
+    ImGui::SetCursorPosY(height - 20.0f * g_scale - (ImGui::GetFontSize() + 16.0f * g_scale));
+    buttons();
+    ImGui::EndChild();
+}
+
+void page_home() {
+    const bool expansion = pn_heroes::available(), inside = pn_heroes::active();
+    const float gap = ImGui::GetStyle().ItemSpacing.x + 4.0f * g_scale, full = ImGui::GetContentRegionAvail().x, w = expansion ? (full - gap) * 0.5f : full, h = 252.0f * g_scale;
+    game_card("un5", w, h, pn_ui::kAccent, inside ? T("PAUSADO", "PAUSED") : T("JOGO PRINCIPAL", "MAIN GAME"), "Ultimate Ninja 5",
+              T("O jogo de PS2 rodando direto no PC, com 60 quadros, tela larga e texturas em HD.", "The PS2 game running natively on PC, with 60 fps, widescreen and HD textures."), [&] {
+                  if (g_launcher) { if (pn_ui::button(T("Jogar agora", "Play now"), Kind::primary)) g_play = true; }
+                  else if (inside) { if (pn_ui::button(T("Voltar ao UN5", "Return to UN5"), Kind::primary)) pn_heroes::leave(); }
+                  else if (pn_ui::button(T("Continuar jogando", "Resume"), Kind::primary)) toggle();
+              });
+    if (expansion) {
+        ImGui::SameLine(0, gap);
+        game_card("h3", w, h, pn_ui::kBlue, T("EXPANSÃO DO MODO HISTÓRIA", "STORY MODE EXPANSION"), "Ultimate Ninja Heroes 3",
+                  T("A história do UN5 continua aqui: Hidan e Kakuzu, a Aldeia da Lua e o caminho do Sasuke até o Itachi.", "UN5's story goes on here: Hidan and Kakuzu, the Hidden Moon Village and Sasuke's road to Itachi."), [&] {
+                      const bool ready = pn_heroes::ready(), saved = pn_heroes::has_saved();
+                      if (!g_launcher) {
+                          if (inside) { if (pn_ui::button(T("Continuar jogando", "Resume"), Kind::primary)) toggle(); }
+                          else if (ready) { if (pn_ui::button(saved ? T("Continuar a expansão", "Continue the expansion") : T("Abrir a expansão", "Open the expansion"), Kind::primary)) pn_heroes::open(saved); }
+                          else if (pn_ui::button(T("Preparar", "Set up"), Kind::primary)) g_page_wanted = kHeroes;
+                          ImGui::SameLine();
+                      }
+                      if (pn_ui::button(T("Saiba mais", "Learn more"))) g_page_wanted = kHeroes;
+                  });
+    }
+    ImGui::Dummy(ImVec2(0, 2.0f * g_scale));
+    pn_ui::begin_card("rapido", T("Ajustes rápidos", "Quick settings"));
+    hd_toggle();
+    portuguese_toggle();
+    { Row r(T("Volume", "Volume")); ImGui::SliderInt("##volume", &g_cfg.volume, 0, 100, "%d%%"); }
+    { Row r(T("Mostrar os quadros por segundo", "Show frames per second")); pn_ui::toggle("fps", &g_cfg.show_fps); }
+    pn_ui::end_card();
+}
+
+void page_graphics() {
+    if (!g_launcher && (g_cfg.scale != g_start_scale || g_cfg.hz60 != g_start_hz60 || g_cfg.pack != g_start_pack)) {
+        pn_ui::begin_card("reinicio");
+        {
+            Row r(T("Há mudanças esperando o jogo reiniciar", "Some changes need a restart"), T("Salve no memory card antes", "Save to the memory card first"), 0.36f);
+            if (pn_ui::button(T("Reiniciar agora", "Restart now"), Kind::primary, ImVec2(-FLT_MIN, 0))) ImGui::OpenPopup("###reiniciar");
+            if (confirm("reiniciar", T("Reiniciar o jogo?", "Restart the game?"), T("O que não foi salvo no memory card do jogo será perdido.", "Anything not saved to the game's memory card will be lost."), T("Reiniciar", "Restart"))) quit_program(true);
+        }
+        pn_ui::end_card();
+    }
+    pn_ui::begin_card("nitidez", T("Nitidez", "Sharpness"));
+    {
+        SDL_DisplayMode dm{};
+        std::string help;
+        if (SDL_GetDesktopDisplayMode(display_index(), &dm) == 0 && dm.h > 0) {
+            char t[96];
+            std::snprintf(t, sizeof t, T("Seu monitor: %d x %d, ideal %dx", "Your monitor: %d x %d, best %dx"), dm.w, dm.h, std::clamp((dm.h + 447) / 448, 1, 5));
+            help = t;
+        }
+        Row r(T("Resolução interna", "Internal resolution"), help.empty() ? nullptr : help.c_str(), 0.5f);
+        const char *scales[] = {T("1x  -  como no PS2", "1x  -  same as PS2"), "2x  -  720p", "3x  -  1080p", "4x  -  1440p", "5x  -  4K"};
         int s = g_cfg.scale - 1;
         if (ImGui::Combo("##escala", &s, scales, 5)) g_cfg.scale = s + 1;
         restart_note(g_cfg.scale != g_start_scale);
-
-        {
-            SDL_DisplayMode dm{};
-            if (SDL_GetDesktopDisplayMode(display_index(), &dm) == 0 && dm.h > 0) {
-                const int best = std::clamp((dm.h + 447) / 448, 1, 5);
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(1);
-                ImGui::TextDisabled(T("Seu monitor: %d x %d  ->  ideal: %dx", "Your monitor: %d x %d  ->  best: %dx"), dm.w, dm.h, best);
-            }
-        }
-
-        row(T("Texturas HD", "HD textures"));
-        if (!g_hd_available) {
-            ImGui::BeginDisabled();
-            bool off = false;
-            ImGui::Checkbox("##hd", &off);
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            ImGui::TextDisabled("%s", g_pack_found ? T("(reinicie o jogo para carregar)", "(restart the game to load)") : T("(pacote não encontrado)", "(pack not found)"));
-        } else if (ImGui::Checkbox("##hd", &g_cfg.hd)) {
-            pn_hd::set_live(g_cfg.hd);
-            g_step = 6;
-        }
+    }
+    hd_toggle();
 #ifdef _WIN32
-        ImGui::SameLine();
-        if (ImGui::Button(T("Escolher pasta...", "Choose folder..."))) g_want_pack = true;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", T("Mostre a pasta do pacote de texturas, já extraída", "Pick the folder of the extracted texture pack"));
-#endif
+    {
+        Row r(T("Pasta das texturas HD", "HD texture folder"), T("Pacote do yamijpg (GBAtemp), já extraído", "yamijpg's pack (GBAtemp), already extracted"), 0.5f);
+        ImGui::BeginDisabled(pn_dialogo::open());
+        if (pn_ui::button(T("Escolher pasta...", "Choose folder..."), Kind::normal, ImVec2(-FLT_MIN, 0))) g_want_pack = true;
+        ImGui::EndDisabled();
         restart_note(g_cfg.pack != g_start_pack);
+    }
+#endif
+    {
+        Row r(T("Suavização de bordas", "Anti-aliasing"), nullptr, 0.5f);
+        const char *smooth[] = {T("Desligada", "Off"), T("Rápida", "Fast"), "SMAA"};
+        if (pn_ui::segments("aa", &g_cfg.edge_aa, smooth, 3)) apply_edge_aa();
+    }
+    { Row r(T("Redução de alta qualidade", "High-quality downscale"), T("Bordas mais lisas em 3x, 4x e 5x", "Smoother edges at 3x, 4x and 5x")); if (pn_ui::toggle("reducao", &g_cfg.fine_downscale)) apply_edge_aa(); }
+    {
+        Row r(T("Sombras definidas", "Sharp shadows"), T("Desligado: borradas, como no PS2", "Off: blurry, same as PS2"));
+        if (pn_ui::toggle("sombras", &g_cfg.sharp_shadows)) { ps2::gs::gpu::set_sharp_shadows(g_cfg.sharp_shadows); g_step = 6; }
+    }
+    pn_ui::end_card();
 
-        row(T("Tela 16:9 (widescreen)", "16:9 widescreen"));
-        if (ImGui::Checkbox("##16x9", &g_cfg.widescreen)) {
-            {
-                std::lock_guard<std::mutex> lock(g_pending_mutex);
-                g_pending_wide = true;
-            }
+    pn_ui::begin_card("formato", T("Formato e estilo", "Shape and style"));
+    {
+        Row r(T("Tela larga (16:9)", "Widescreen (16:9)"), T("Correção do ElHecht, da comunidade do PCSX2", "ElHecht's patch, from the PCSX2 community"));
+        if (pn_ui::toggle("16x9", &g_cfg.widescreen)) {
+            { std::lock_guard<std::mutex> lock(g_pending_mutex); g_pending_wide = true; }
             g_step = 6;
             fit_window_aspect();
         }
-
-        row(T("Interface sem esticar em 16:9", "Unstretched interface in 16:9"));
+    }
+    {
+        Row r(T("Interface sem esticar em 16:9", "Unstretched interface in 16:9"), T("Barras de vida, retratos, mapa e textos", "Health bars, portraits, map and text"));
         ImGui::BeginDisabled(!g_cfg.widescreen);
-        if (ImGui::Checkbox("##interface", &g_cfg.hud_ratio)) {
-            ps2::gs::hud::set_enabled(g_cfg.hud_ratio);
-            g_step = 6;
-        }
+        if (pn_ui::toggle("interface", &g_cfg.hud_ratio)) { ps2::gs::hud::set_enabled(g_cfg.hud_ratio); g_step = 6; }
         ImGui::EndDisabled();
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", T("Barras de vida, retratos, mapa e textos", "Health bars, portraits, map and text"));
-
-        row(T("Suavização de bordas", "Anti-aliasing"));
-        const char *smooth[] = {T("Desligada", "Off"), T("Rápida", "Fast"), T("SMAA (melhor)", "SMAA (best)")};
-        if (ImGui::Combo("##aa", &g_cfg.edge_aa, smooth, 3)) apply_edge_aa();
-
-        row(T("Redução de alta qualidade", "High-quality downscale"));
-        if (ImGui::Checkbox("##reducao", &g_cfg.fine_downscale)) apply_edge_aa();
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", T("Bordas mais lisas em 3x, 4x e 5x", "Smoother edges at 3x, 4x and 5x"));
-
-        row(T("Sombras definidas", "Sharp shadows"));
-        if (ImGui::Checkbox("##sombras", &g_cfg.sharp_shadows)) {
-            ps2::gs::gpu::set_sharp_shadows(g_cfg.sharp_shadows);
-            g_step = 6;
-        }
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", T("Desligado: borradas, como no PS2", "Off: blurry, same as PS2"));
-
-        row(T("Botões na tela", "On-screen buttons"));
-        const char *pads[] = {T("Automático (conforme o controle)", "Automatic (match the controller)"), "PlayStation", "Xbox"};
-        if (ImGui::Combo("##botoes", &g_cfg.buttons, pads, 3)) g_step = 6;
-
-        row(T("Filtro de TV antiga", "Old TV filter"));
-        const char *tubes[] = {T("Desligado", "Off"), T("Linhas suaves", "Soft scanlines"), T("TV de tubo (curva)", "CRT (curved)")};
-        if (ImGui::Combo("##tv", &g_cfg.crt, tubes, 3)) apply_edge_aa();
-
-        row(T("Ritmo do jogo", "Game speed"));
-        const char *rates[] = {T("60 Hz  (mais fluido, ~20% mais rápido)", "60 Hz  (smoother, ~20% faster)"), T("50 Hz  (ritmo da versão europeia)", "50 Hz  (European release speed)")};
-        int r = g_cfg.hz60 ? 0 : 1;
-        if (ImGui::Combo("##ritmo", &r, rates, 2)) g_cfg.hz60 = r == 0;
+    }
+    {
+        Row r(T("Filtro de TV antiga", "Old TV filter"), nullptr, 0.5f);
+        const char *tubes[] = {T("Desligado", "Off"), T("Linhas", "Scanlines"), T("Tubo", "CRT")};
+        if (pn_ui::segments("tv", &g_cfg.crt, tubes, 3)) apply_edge_aa();
+    }
+    {
+        Row r(T("Botões mostrados na tela", "On-screen buttons"), nullptr, 0.5f);
+        const char *pads[] = {T("Automático", "Automatic"), "PlayStation", "Xbox"};
+        if (pn_ui::segments("botoes", &g_cfg.buttons, pads, 3)) g_step = 6;
+    }
+    {
+        Row r(T("Ritmo do jogo", "Game speed"), T("50 Hz é o da versão europeia; 60 Hz é mais fluido e ~20% mais rápido", "50 Hz is the European speed; 60 Hz is smoother and ~20% faster"), 0.5f);
+        const char *rates[] = {"60 Hz", "50 Hz"};
+        int i = g_cfg.hz60 ? 0 : 1;
+        if (pn_ui::segments("ritmo", &i, rates, 2)) g_cfg.hz60 = i == 0;
         restart_note(g_cfg.hz60 != g_start_hz60);
-
-        row(T("Jogo em português", "Game in Portuguese"));
-        ImGui::BeginDisabled(!g_phrases);
-        if (ImGui::Checkbox("##ptbr", &g_cfg.ptbr)) ps2::traducao::set_enabled(g_cfg.ptbr);
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (g_phrases) ImGui::TextDisabled(T("%zu frases. Deixe o jogo em ESPANHOL.", "%zu lines. Set the game to SPANISH."), g_phrases);
-        else ImGui::TextDisabled("%s", T("Falta o arquivo traducao/pt-br.txt", "Missing file traducao/pt-br.txt"));
-
-        row("Idioma do menu / Menu language");
-        const char *languages[] = {T("Automático (o do Windows)", "Automatic (same as Windows)"), "Português", "English"};
-        ImGui::Combo("##idioma", &g_cfg.language, languages, 3);
-
-        row(T("Mostrar FPS na tela", "Show FPS"));
-        ImGui::Checkbox("##fps", &g_cfg.show_fps);
-        ImGui::EndTable();
     }
-    if (!g_launcher && (g_cfg.scale != g_start_scale || g_cfg.hz60 != g_start_hz60 || g_cfg.pack != g_start_pack)) {
-        ImGui::Spacing();
-        if (ImGui::Button(T("  Reiniciar o jogo agora para aplicar  ", "  Restart the game now to apply  "))) ImGui::OpenPopup("###reiniciar");
+    pn_ui::end_card();
+
+    pn_ui::begin_card("idioma", T("Idioma", "Language"));
+    portuguese_toggle();
+    {
+        Row r("Menu", nullptr, 0.5f);
+        const char *languages[] = {T("Automático", "Automatic"), "Português", "English"};
+        pn_ui::segments("idioma", &g_cfg.language, languages, 3);
     }
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    if (ImGui::BeginPopupModal(T("Reiniciar o jogo?###reiniciar", "Restart the game?###reiniciar"), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
-        ImGui::TextUnformatted(T("O que não foi salvo no memory card do jogo será perdido.", "Anything not saved to the game's memory card will be lost."));
-        ImGui::Spacing();
-        if (ImGui::Button(T("  Reiniciar  ", "  Restart  "))) {
-            save();
-            g_restart = true;
-            SDL_Event quit{};
-            quit.type = SDL_QUIT;
-            SDL_PushEvent(&quit);
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(T("  Cancelar  ", "  Cancel  "))) ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-    }
-    ImGui::Spacing();
-    hint(T("A tela 16:9 usa o patch de widescreen do ElHecht (comunidade do PCSX2). F4 liga/desliga as texturas HD durante o jogo. "
-           "Texturas HD: pacote do yamijpg (GBAtemp).",
-           "16:9 uses ElHecht's widescreen patch (PCSX2 community). F4 toggles the HD textures while playing. "
-           "HD textures: yamijpg's pack (GBAtemp)."));
+    pn_ui::end_card();
 }
 
-void tab_display() {
+void page_display() {
     const int displays = std::max(1, SDL_GetNumVideoDisplays());
     const int disp = display_index();
-    if (begin_rows("##tela")) {
-        row(T("Monitor", "Monitor"));
-        std::string current = std::to_string(disp + 1) + ": " + (SDL_GetDisplayName(disp) ? SDL_GetDisplayName(disp) : "monitor");
+    pn_ui::begin_card("tela");
+    {
+        Row r(T("Modo de exibição", "Display mode"), T("F11 troca durante o jogo", "F11 switches while playing"), 0.5f);
+        const char *modes[] = {T("Janela", "Window"), T("Tela cheia", "Fullscreen")};
+        if (pn_ui::segments("modo", &g_cfg.display_mode, modes, 2)) apply_display(true);
+    }
+    {
+        Row r("Monitor", nullptr, 0.5f);
+        const std::string current = std::to_string(disp + 1) + ": " + (SDL_GetDisplayName(disp) ? SDL_GetDisplayName(disp) : "monitor");
         if (ImGui::BeginCombo("##monitor", current.c_str())) {
             for (int i = 0; i < displays; ++i) {
                 SDL_DisplayMode dm{};
                 SDL_GetDesktopDisplayMode(i, &dm);
-                const std::string name = std::to_string(i + 1) + ": " + (SDL_GetDisplayName(i) ? SDL_GetDisplayName(i) : "monitor") + "  (" +
-                                         std::to_string(dm.w) + " x " + std::to_string(dm.h) + ")";
-                if (ImGui::Selectable(name.c_str(), i == disp)) {
-                    g_cfg.monitor = i;
-                    apply_display(true);
-                }
+                const std::string name = std::to_string(i + 1) + ": " + (SDL_GetDisplayName(i) ? SDL_GetDisplayName(i) : "monitor") + "  (" + std::to_string(dm.w) + " x " + std::to_string(dm.h) + ")";
+                if (ImGui::Selectable(name.c_str(), i == disp)) { g_cfg.monitor = i; apply_display(true); }
             }
             ImGui::EndCombo();
         }
-
-        row(T("Modo de exibição", "Display mode"));
-        const char *modes[] = {T("Janela", "Window"), T("Tela cheia", "Fullscreen")};
-        if (ImGui::Combo("##modo", &g_cfg.display_mode, modes, 2)) apply_display(true);
-
-        row(T("Resolução", "Resolution"));
+    }
+    {
+        Row r(T("Resolução", "Resolution"), nullptr, 0.5f);
         SDL_DisplayMode desk{};
         SDL_GetDesktopDisplayMode(disp, &desk);
         if (g_cfg.display_mode == 0) {
             // tamanhos de janela que cabem no monitor, na proporcao da imagem
-            std::vector<std::pair<int, int>> sizes;
-            for (const int h : {480, 600, 720, 768, 864, 900, 960, 1080, 1200, 1440, 1600, 2160}) {
-                const int w = g_cfg.widescreen ? h * 16 / 9 : h * 4 / 3;
-                if (w <= desk.w && h <= desk.h - 40) sizes.emplace_back(w, h);
-            }
             const std::string cur = std::to_string(g_cfg.window_w) + " x " + std::to_string(g_cfg.window_h);
             if (ImGui::BeginCombo("##janela", cur.c_str())) {
-                for (const auto &[w, h] : sizes) {
+                for (const int h : {480, 600, 720, 768, 864, 900, 960, 1080, 1200, 1440, 1600, 2160}) {
+                    const int w = g_cfg.widescreen ? h * 16 / 9 : h * 4 / 3;
+                    if (w > desk.w || h > desk.h - 40) continue;
                     const std::string name = std::to_string(w) + " x " + std::to_string(h);
-                    if (ImGui::Selectable(name.c_str(), w == g_cfg.window_w && h == g_cfg.window_h)) {
-                        g_cfg.window_w = w;
-                        g_cfg.window_h = h;
-                        apply_display(true);
-                    }
+                    if (ImGui::Selectable(name.c_str(), w == g_cfg.window_w && h == g_cfg.window_h)) { g_cfg.window_w = w; g_cfg.window_h = h; apply_display(true); }
                 }
                 ImGui::EndCombo();
             }
         } else {
             ImGui::AlignTextToFramePadding();
-            ImGui::Text(T("A do monitor: %d x %d", "Same as the monitor: %d x %d"), desk.w, desk.h);
+            ImGui::Text(T("A do monitor: %d x %d, %d Hz", "Same as the monitor: %d x %d, %d Hz"), desk.w, desk.h, desk.refresh_rate);
         }
-
-        row(T("Sincronização vertical (VSync)", "Vertical sync (VSync)"));
-        if (ImGui::Checkbox("##vsync", &g_cfg.vsync)) apply_vsync();
-        ImGui::EndTable();
     }
-    ImGui::Spacing();
-    hint(T("F11 alterna entre janela e tela cheia. Com VSync ligado a imagem não rasga, mas pode ter um pouco mais de atraso.", "F11 switches between window and fullscreen. VSync removes tearing but may add a little input lag."));
+    { Row r(T("Sincronização vertical (VSync)", "Vertical sync (VSync)"), T("A imagem não rasga; os quadros acompanham a tela", "No tearing; frames follow the screen")); if (pn_ui::toggle("vsync", &g_cfg.vsync)) apply_vsync(); }
+    { Row r(T("Mostrar os quadros por segundo", "Show frames per second")); pn_ui::toggle("fps", &g_cfg.show_fps); }
+    pn_ui::end_card();
 }
 
-void tab_audio() {
-    if (begin_rows("##audio")) {
-        row(T("Volume geral", "Master volume"));
-        ImGui::SliderInt("##volume", &g_cfg.volume, 0, 100, "%d%%");
-
-        row(T("Sem som (mudo)", "Mute"));
-        ImGui::Checkbox("##mudo", &g_cfg.mute);
-
-        row(T("Saída de áudio", "Audio output"));
+void page_audio() {
+    pn_ui::begin_card("audio");
+    { Row r(T("Volume geral", "Master volume"), T("Vale para o UN5 e para a expansão", "For UN5 and the expansion"), 0.5f); ImGui::SliderInt("##volume", &g_cfg.volume, 0, 100, "%d%%"); }
+    { Row r(T("Sem som", "Mute")); pn_ui::toggle("mudo", &g_cfg.mute); }
+    {
+        Row r(T("Saída de áudio", "Audio output"), nullptr, 0.5f);
+        const auto pick = [](const std::string &name) {
+            g_cfg.audio_device = name;
+            std::lock_guard<std::mutex> lock(g_pending_mutex);
+            g_pending_audio = true;
+        };
         const std::string cur = g_cfg.audio_device.empty() ? std::string(T("Padrão do sistema", "System default")) : g_cfg.audio_device;
         if (ImGui::BeginCombo("##saida", cur.c_str())) {
-            if (ImGui::Selectable(T("Padrão do sistema", "System default"), g_cfg.audio_device.empty())) {
-                g_cfg.audio_device.clear();
-                std::lock_guard<std::mutex> lock(g_pending_mutex);
-                g_pending_audio = true;
-            }
-            for (int i = 0; i < SDL_GetNumAudioDevices(0); ++i) {
-                const char *n = SDL_GetAudioDeviceName(i, 0);
-                if (!n) continue;
-                if (ImGui::Selectable(n, g_cfg.audio_device == n)) {
-                    g_cfg.audio_device = n;
-                    std::lock_guard<std::mutex> lock(g_pending_mutex);
-                    g_pending_audio = true;
-                }
-            }
+            if (ImGui::Selectable(T("Padrão do sistema", "System default"), g_cfg.audio_device.empty())) pick("");
+            for (int i = 0; i < SDL_GetNumAudioDevices(0); ++i)
+                if (const char *n = SDL_GetAudioDeviceName(i, 0); n && ImGui::Selectable(n, g_cfg.audio_device == n)) pick(n);
             ImGui::EndCombo();
         }
-        ImGui::EndTable();
     }
-    ImGui::Spacing();
-    if (!g_launcher) hint(T("O som do jogo fica pausado enquanto este menu está aberto.", "Game sound is paused while this menu is open."));
+    if (!g_launcher) pn_ui::note(T("O som fica pausado enquanto este menu está aberto.", "Sound is paused while this menu is open."));
+    pn_ui::end_card();
 }
 
-void tab_controls() {
-    if (ImGui::BeginTable("##opcoes_controle", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) {
-        ImGui::TableSetupColumn("nome", ImGuiTableColumnFlags_WidthStretch, 0.42f);
-        ImGui::TableSetupColumn("valor", ImGuiTableColumnFlags_WidthStretch, 0.58f);
-        row(T("Vibração do controle", "Controller vibration"));
-        ImGui::Checkbox("##vibra", &g_cfg.vibration);
-        row(T("Zona morta dos analógicos", "Stick dead zone"));
-        ImGui::SliderInt("##zona", &g_cfg.deadzone, 0, 40, "%d%%");
-        row(T("Controles conectados", "Connected controllers"));
-        int found = 0;
-        for (int i = 0; i < SDL_NumJoysticks(); ++i)
-            if (SDL_IsGameController(i)) {
-                if (found++) ImGui::TableSetColumnIndex(1);
-                ImGui::AlignTextToFramePadding();
-                ImGui::Text(T("Jogador %d: %s", "Player %d: %s"), found, SDL_GameControllerNameForIndex(i) ? SDL_GameControllerNameForIndex(i) : "controle");
-            }
-        if (!found) {
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("%s", T("nenhum (usando o teclado)", "none (using the keyboard)"));
-        }
-        ImGui::EndTable();
-    }
-    ImGui::Spacing();
-    hint(T("Clique (ou aperte X/A) num botão da lista e depois aperte a tecla ou o botão do controle que quer usar. Esc cancela.", "Click (or press X/A) an entry in the list, then press the key or controller button you want. Esc cancels."));
-    const float table_h = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 1.2f;
-    if (ImGui::BeginTable("##mapa", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_PadOuterX,
-                          ImVec2(0, std::max(table_h, ImGui::GetFrameHeight() * 4)))) {
-        ImGui::TableSetupScrollFreeze(0, 1);
+void page_controls() {
+    pn_ui::begin_card("controle");
+    { Row r(T("Vibração", "Vibration")); pn_ui::toggle("vibra", &g_cfg.vibration); }
+    { Row r(T("Zona morta dos analógicos", "Stick dead zone"), T("Aumente se o personagem anda sozinho", "Raise it if the character moves on its own"), 0.5f); ImGui::SliderInt("##zona", &g_cfg.deadzone, 0, 40, "%d%%"); }
+    std::string pads;
+    int found = 0;
+    for (int i = 0; i < SDL_NumJoysticks(); ++i)
+        if (SDL_IsGameController(i)) ++found, pads += (found > 1 ? "\n" : "") + std::string(T("Jogador ", "Player ")) + std::to_string(found) + ": " + (SDL_GameControllerNameForIndex(i) ? SDL_GameControllerNameForIndex(i) : "controle");
+    { Row r(T("Conectados", "Connected"), nullptr, 0.5f); ImGui::AlignTextToFramePadding(); ImGui::TextWrapped("%s", found ? pads.c_str() : T("Nenhum (usando o teclado)", "None (using the keyboard)")); }
+    pn_ui::end_card();
+
+    pn_ui::begin_card("mapa", T("Botões", "Buttons"));
+    pn_ui::note(T("Escolha um item e aperte a tecla ou o botão que quer usar. Esc cancela.", "Pick an entry, then press the key or button you want. Esc cancels."));
+    if (ImGui::BeginTable("##mapa", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn(T("Comando", "Action"), ImGuiTableColumnFlags_WidthStretch, 0.40f);
         ImGui::TableSetupColumn(T("Teclado", "Keyboard"), ImGuiTableColumnFlags_WidthStretch, 0.30f);
         ImGui::TableSetupColumn(T("Controle", "Controller"), ImGuiTableColumnFlags_WidthStretch, 0.30f);
@@ -1213,17 +1185,11 @@ void tab_controls() {
             ImGui::TextUnformatted(action_name(a));
             ImGui::TableSetColumnIndex(1);
             const bool cap_key = g_capture == Capture::key && g_capture_action == a;
-            if (ImGui::Button(cap_key ? T("aperte uma tecla...", "press a key...") : key_label(g_cfg.key[a]).c_str(), ImVec2(-FLT_MIN, 0))) {
-                g_capture = Capture::key;
-                g_capture_action = a;
-            }
+            if (ImGui::Button(((cap_key ? std::string(T("aperte uma tecla...", "press a key...")) : key_label(g_cfg.key[a])) + "##t").c_str(), ImVec2(-FLT_MIN, 0))) { g_capture = Capture::key; g_capture_action = a; }
             ImGui::TableSetColumnIndex(2);
             if (has_pad(a)) {
                 const bool cap_pad = g_capture == Capture::pad && g_capture_action == a;
-                if (ImGui::Button(cap_pad ? T("aperte no controle...", "press a button...") : pad_label(g_cfg.pad[a]).c_str(), ImVec2(-FLT_MIN, 0))) {
-                    g_capture = Capture::pad;
-                    g_capture_action = a;
-                }
+                if (ImGui::Button(((cap_pad ? std::string(T("aperte no controle...", "press a button...")) : pad_label(g_cfg.pad[a])) + "##c").c_str(), ImVec2(-FLT_MIN, 0))) { g_capture = Capture::pad; g_capture_action = a; }
             } else {
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextDisabled("%s", a < 20 ? T("analógico esquerdo", "left stick") : T("analógico direito", "right stick"));
@@ -1232,216 +1198,227 @@ void tab_controls() {
         }
         ImGui::EndTable();
     }
-    if (ImGui::Button(T("Restaurar controles padrão", "Restore default controls"))) g_cfg.default_controls();
+    if (pn_ui::button(T("Restaurar o padrão", "Restore defaults"))) g_cfg.default_controls();
+    pn_ui::end_card();
 }
 
-void tab_saves() {
+void page_saves() {
     static int confirm_copy = -1, confirm_slot = 0;
-    const float line = ImGui::GetFrameHeightWithSpacing();
-    if (!g_launcher) {
-        if (begin_rows("##estados")) {
-            for (int i = 1; i <= kSlots; ++i) {
-                ImGui::PushID(i);
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                const std::string when = file_time(slot_path(i));
-                const std::string name = T("Espaço ", "Slot ") + std::to_string(i) + "    " + (when.empty() ? std::string(T("vazio", "empty")) : when);
-                if (ImGui::RadioButton(name.c_str(), g_cfg.slot == i)) g_cfg.slot = i;
-                ImGui::TableSetColumnIndex(1);
-                if (ImGui::Button(T("Salvar aqui", "Save here"))) {
-                    g_cfg.slot = i;
-                    if (when.empty()) state_op(false, slot_path(i));
-                    else confirm_slot = i;
-                }
-                ImGui::SameLine();
-                ImGui::BeginDisabled(when.empty());
-                if (ImGui::Button(T("Carregar", "Load"))) {
-                    g_cfg.slot = i;
-                    toggle();
-                    state_op(true, slot_path(i));
-                }
-                ImGui::EndDisabled();
-                ImGui::PopID();
-            }
-            ImGui::EndTable();
-        }
-        if (confirm_slot) ImGui::OpenPopup("###trocar");
-        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        if (ImGui::BeginPopupModal(T("Trocar o que está salvo?###trocar", "Overwrite this slot?###trocar"), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
-            ImGui::Text(T("O ponto que está no espaço %d será trocado pelo de agora.", "The state in slot %d will be replaced by the current one."), confirm_slot);
-            ImGui::Spacing();
-            if (ImGui::Button(T("  Trocar  ", "  Overwrite  "))) {
-                state_op(false, slot_path(confirm_slot));
-                confirm_slot = 0;
-                ImGui::CloseCurrentPopup();
+    if (!g_launcher && !pn_heroes::active()) {
+        pn_ui::begin_card("estados", T("Salvar em qualquer ponto", "Save anywhere"));
+        for (int i = 1; i <= kSlots; ++i) {
+            const std::string when = file_time(slot_path(i)), name = T("Espaço ", "Slot ") + std::to_string(i);
+            Row r(name.c_str(), when.empty() ? T("Vazio", "Empty") : when.c_str(), 0.55f);
+            const float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            if (pn_ui::button(T("Salvar", "Save"), Kind::normal, ImVec2(w, 0))) {
+                g_cfg.slot = i;
+                if (when.empty()) state_op(false, slot_path(i));
+                else confirm_slot = i;
             }
             ImGui::SameLine();
-            if (ImGui::Button(T("  Cancelar  ", "  Cancel  "))) {
-                confirm_slot = 0;
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::EndPopup();
+            ImGui::BeginDisabled(when.empty());
+            if (pn_ui::button(T("Carregar", "Load"), g_cfg.slot == i && !when.empty() ? Kind::primary : Kind::normal, ImVec2(w, 0))) { g_cfg.slot = i; toggle(); state_op(true, slot_path(i)); }
+            ImGui::EndDisabled();
         }
         const std::string undo = file_time("estados/desfazer.sav");
         ImGui::BeginDisabled(undo.empty());
-        if (ImGui::Button(T("Desfazer o último carregamento", "Undo the last load"))) {
-            toggle();
-            state_op(true, "estados/desfazer.sav");
-        }
+        if (pn_ui::button(T("Desfazer o último carregamento", "Undo the last load"))) { toggle(); state_op(true, "estados/desfazer.sav"); }
         ImGui::EndDisabled();
-        hint(T("Durante o jogo: F5 salva e F8 carrega o espaço marcado. Continue salvando também dentro do jogo: atualizações do port podem não abrir pontos antigos.",
-               "While playing: F5 saves and F8 loads the selected slot. Keep saving inside the game too: port updates may not open old states."));
-        ImGui::Separator();
+        const std::string keys = std::string(T("F5 salva e F8 carrega o espaço ", "F5 saves and F8 loads slot ")) + std::to_string(g_cfg.slot) +
+                                 T(". Continue salvando também dentro do jogo: versões novas podem não abrir pontos antigos.", ". Keep saving inside the game too: new versions may not open old states.");
+        pn_ui::note(keys.c_str());
+        if (confirm_slot && !ImGui::IsPopupOpen("###trocar")) ImGui::OpenPopup("###trocar");
+        const std::string body = std::string(T("O ponto do espaço ", "The state in slot ")) + std::to_string(confirm_slot) + T(" será trocado pelo de agora.", " will be replaced by the current one.");
+        const bool ok = confirm("trocar", T("Trocar o que está salvo?", "Overwrite this slot?"), body.c_str(), T("Trocar", "Overwrite"));
+        if (ok) state_op(false, slot_path(confirm_slot));
+        if (ok || !ImGui::IsPopupOpen("###trocar")) confirm_slot = 0;
+        pn_ui::end_card();
     }
-    if (begin_rows("##avanco")) {
-        row(T("Velocidade do avanço rápido", "Fast forward speed"));
-        ImGui::SliderInt("##velocidade", &g_cfg.fast_speed, 2, 5, "%dx");
-        row(T("Avanço: apertar liga e desliga", "Fast forward: press to toggle"));
-        ImGui::Checkbox("##alterna", &g_cfg.fast_toggle);
-        ImGui::SameLine();
-        ImGui::TextDisabled(T("Tecla: %s", "Key: %s"), key_label(g_cfg.key[kFast]).c_str());
-        row(T("Cópia automática do save", "Automatic save backup"));
-        ImGui::Checkbox("##copias", &g_cfg.backup);
-        ImGui::SameLine();
-        ImGui::TextDisabled(T("Guarda as %d últimas, na pasta save/copias", "Keeps the last %d, in the save/copias folder"), kCopies);
-        ImGui::EndTable();
+    if (pn_heroes::active()) {
+        pn_ui::begin_card("estadosh3", T("Salvar na expansão", "Saving in the expansion"));
+        {
+            Row r(T("Espaço usado por F5 e F8", "Slot used by F5 and F8"), nullptr, 0.5f);
+            const char *names[] = {"1", "2", "3", "4", "5"};
+            int i = g_cfg.slot - 1;
+            if (pn_ui::segments("vaga", &i, names, kSlots)) g_cfg.slot = i + 1;
+        }
+        pn_ui::note(T("F5 salva e F8 carrega durante o Heroes 3. Os espaços dele são separados dos do UN5.", "F5 saves and F8 loads while playing Heroes 3. Its slots are separate from UN5's."));
+        pn_ui::end_card();
     }
+    pn_ui::begin_card("cartao", T("Salvar dentro do UN5", "Saving inside UN5"));
+    {
+        Row r(T("Salvar e carregar direto", "Save and load directly"), T("\"Carregar jogo\" abre o último save; o ponto de luz do mapa salva na hora", "\"Load Game\" opens your latest save; the light on the map saves at once"));
+        if (pn_ui::toggle("direto", &g_cfg.direct_save)) ps2::salvar::set_enabled(g_cfg.direct_save);
+    }
+    pn_ui::note(T("Desligue para escolher entre os três espaços do memory card, como no PS2.", "Turn it off to pick one of the three memory card slots, as on the PS2."));
+    pn_ui::end_card();
+
+    pn_ui::begin_card("avanco", T("Avanço rápido", "Fast forward"));
+    { Row r(T("Velocidade", "Speed"), nullptr, 0.5f); const char *names[] = {"2x", "3x", "4x", "5x"}; int i = g_cfg.fast_speed - 2; if (pn_ui::segments("vel", &i, names, 4)) g_cfg.fast_speed = i + 2; }
+    { const std::string key = std::string(T("Tecla: ", "Key: ")) + key_label(g_cfg.key[kFast]); Row r(T("Apertar uma vez liga e desliga", "Press once to toggle"), key.c_str()); pn_ui::toggle("alterna", &g_cfg.fast_toggle); }
+    pn_ui::end_card();
+
+    pn_ui::begin_card("copias", T("Cópias do memory card do UN5", "UN5 memory card backups"));
+    { Row r(T("Copiar a cada vez que o jogo salva", "Back up every time the game saves"), T("Guarda as 10 últimas, na pasta save/copias", "Keeps the last 10, in the save/copias folder")); pn_ui::toggle("copias", &g_cfg.backup); }
     if (g_copies_stale.exchange(false)) g_copies = list_copies();
-    if (g_copies.empty()) return;
-    ImGui::TextUnformatted(T("Restaurar uma cópia do memory card:", "Restore a memory card backup:"));
-    if (ImGui::BeginChild("##lista", ImVec2(0, std::max(line * 3.2f, ImGui::GetContentRegionAvail().y)), ImGuiChildFlags_Borders)) {
-        for (int i = 0; i < static_cast<int>(g_copies.size()); ++i) {
-            const std::string &n = g_copies[static_cast<std::size_t>(i)];  // un5_AAAA-MM-DD_HH-MM-SS.ps2
-            const std::string when = english() ? n.substr(4, 10) + "  " + n.substr(15, 2) + ":" + n.substr(18, 2) + ":" + n.substr(21, 2)
-                                               : n.substr(12, 2) + "/" + n.substr(9, 2) + "/" + n.substr(4, 4) + "  " + n.substr(15, 2) + ":" + n.substr(18, 2) + ":" + n.substr(21, 2);
-            ImGui::PushID(i);
-            if (ImGui::Button(T("Restaurar", "Restore"))) confirm_copy = i;
-            ImGui::SameLine();
-            ImGui::TextUnformatted(when.c_str());
-            ImGui::PopID();
-        }
+    for (int i = 0; i < static_cast<int>(g_copies.size()); ++i) {
+        const std::string &n = g_copies[static_cast<std::size_t>(i)];  // un5_AAAA-MM-DD_HH-MM-SS.ps2
+        const std::string when = english() ? n.substr(4, 10) + "  " + n.substr(15, 2) + ":" + n.substr(18, 2) + ":" + n.substr(21, 2)
+                                           : n.substr(12, 2) + "/" + n.substr(9, 2) + "/" + n.substr(4, 4) + "  " + n.substr(15, 2) + ":" + n.substr(18, 2) + ":" + n.substr(21, 2);
+        Row r(when.c_str(), nullptr, 0.32f);
+        if (pn_ui::button(T("Restaurar", "Restore"), Kind::normal, ImVec2(-FLT_MIN, 0))) confirm_copy = i;
     }
-    ImGui::EndChild();
-    if (confirm_copy >= 0) ImGui::OpenPopup("###restaurar");
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    if (ImGui::BeginPopupModal(T("Restaurar esta cópia?###restaurar", "Restore this backup?###restaurar"), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
-        ImGui::TextUnformatted(T("O save atual também será guardado como cópia, então dá para voltar atrás.", "The current save is backed up too, so you can go back."));
-        ImGui::Spacing();
-        if (ImGui::Button(T("  Restaurar  ", "  Restore  "))) {
-            if (confirm_copy < static_cast<int>(g_copies.size())) restore_copy(std::string(g_copies[static_cast<std::size_t>(confirm_copy)]));
-            confirm_copy = -1;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(T("  Cancelar  ", "  Cancel  "))) {
-            confirm_copy = -1;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
-    }
+    if (confirm_copy >= 0 && !ImGui::IsPopupOpen("###restaurar")) ImGui::OpenPopup("###restaurar");
+    const bool ok = confirm("restaurar", T("Restaurar esta cópia?", "Restore this backup?"), T("O save atual também será guardado como cópia, então dá para voltar atrás.", "The current save is backed up too, so you can go back."), T("Restaurar", "Restore"));
+    if (ok && confirm_copy < static_cast<int>(g_copies.size())) restore_copy(std::string(g_copies[static_cast<std::size_t>(confirm_copy)]));
+    if (ok || !ImGui::IsPopupOpen("###restaurar")) confirm_copy = -1;
+    pn_ui::end_card();
+}
+
+void page_about() {
+    pn_ui::begin_card("projeto", "Projeto Amaterasu");
+    pn_ui::text(T("Porte de fã, gratuito, feito para quem tem o próprio jogo. Nenhum arquivo do jogo vem junto. Naruto Shippuden e os jogos Ultimate Ninja pertencem aos seus donos; este projeto não tem ligação com eles.",
+                  "A free fan port for people who own the games. No game files are included. Naruto Shippuden and the Ultimate Ninja games belong to their owners; this project is not affiliated with them."), 16.0f, pn_ui::kText);
+    pn_ui::note(T("Versão " AMATERASU_VERSAO, "Version " AMATERASU_VERSAO));
+    pn_ui::end_card();
+    pn_ui::begin_card("teclas", T("Teclas", "Keys"));
+    pn_ui::note(T("F1 ou Esc  -  este menu (no controle: botão PS ou Guide)\nF4  -  texturas HD do UN5\nF5 e F8  -  salvar e carregar o ponto\nF9  -  foto da tela, na pasta capturas\nF11  -  janela ou tela cheia",
+                  "F1 or Esc  -  this menu (controller: PS or Guide button)\nF4  -  UN5 HD textures\nF5 and F8  -  save and load state\nF9  -  screenshot, in the \"capturas\" folder\nF11  -  window or fullscreen"));
+    if (!g_launcher && pn_ui::button(T("Tirar foto (F9)", "Take a screenshot (F9)"))) mark_problem();
+    pn_ui::end_card();
+    pn_ui::begin_card("creditos", T("Créditos", "Credits"));
+    pn_ui::note(T("Motor do UN5: PS2 Web Recomp (licença MIT), com mudanças nossas.\nExpansão: PPSSPP, de Henrik Rydgård e colaboradores (GPL 2.0 ou posterior, ppsspp.org), com mudanças nossas.\n"
+                  "Interface: Dear ImGui, de Omar Cornut (MIT). Janela, som e controles: SDL2.\nTela larga: ElHecht. Texturas HD do UN5: yamijpg. Texturas HD do Heroes 3: MESKH4H4.\nTexturas refeitas: rede do Real-ESRGAN, de Xintao Wang e outros (BSD-3).\nAs licenças completas estão na pasta creditos.",
+                  "UN5 engine: PS2 Web Recomp (MIT license), with our changes.\nExpansion: PPSSPP, by Henrik Rydgård and contributors (GPL 2.0 or later, ppsspp.org), with our changes.\n"
+                  "Interface: Dear ImGui, by Omar Cornut (MIT). Window, sound and controllers: SDL2.\nWidescreen: ElHecht. UN5 HD textures: yamijpg. Heroes 3 HD textures: MESKH4H4.\nUpscaled textures: Real-ESRGAN network, by Xintao Wang and others (BSD-3).\nFull licenses are in the \"creditos\" folder."));
+    pn_ui::end_card();
+}
+
+struct PageInfo { pn_ui::Icon icon; const char *pt, *en, *pt_sub, *en_sub; };
+const PageInfo kInfo[kPages] = {
+    {pn_ui::Icon::home, "Início", "Home", "", ""},
+    {pn_ui::Icon::scroll, "Expansão Heroes 3", "Heroes 3 expansion", "", ""},
+    {pn_ui::Icon::picture, "Gráficos", "Graphics", "Imagem do Ultimate Ninja 5", "Ultimate Ninja 5 picture"},
+    {pn_ui::Icon::screen, "Tela", "Display", "Vale para o UN5 e para a expansão", "For UN5 and the expansion"},
+    {pn_ui::Icon::sound, "Áudio", "Audio", "", ""},
+    {pn_ui::Icon::pad, "Controles", "Controls", "Os mesmos botões valem para o UN5 e para a expansão", "The same buttons work in UN5 and in the expansion"},
+    {pn_ui::Icon::save, "Salvar", "Saves", "", ""},
+    {pn_ui::Icon::info, "Sobre", "About", "", ""}};
+
+bool page_visible(int p) { return p != kHeroes || pn_heroes::available(); }
+
+bool side_item(int p) {
+    using namespace pn_ui;
+    const float h = 42.0f * g_scale, w = ImGui::GetContentRegionAvail().x;
+    ImGui::PushID(p);
+    if (g_focus == p) { ImGui::SetKeyboardFocusHere(); g_focus = -1; }
+    const bool pressed = ImGui::InvisibleButton("pagina", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
+    if (g_page == p && ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+    static int focused = -1;
+    bool pick = pressed;
+    if (ImGui::IsItemFocused()) { if (focused != p && ImGui::GetIO().NavVisible) pick = true; focused = p; }
+    else if (focused == p) focused = -1;
+    const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    ImDrawList *d = ImGui::GetWindowDrawList();
+    const bool sel = g_page == p, hot = ImGui::IsItemHovered();
+    if (sel || hot) d->AddRectFilled(a, b, ImGui::GetColorU32(sel ? IM_COL32(255, 138, 38, 34) : IM_COL32(255, 255, 255, 12)), 9.0f * g_scale);
+    if (sel) d->AddRectFilled(ImVec2(a.x, a.y + h * 0.25f), ImVec2(a.x + 3.5f * g_scale, b.y - h * 0.25f), ImGui::GetColorU32(kAccent), 2.0f * g_scale);
+    const ImU32 col = ImGui::GetColorU32(sel ? kAccent : hot ? kText : IM_COL32(186, 191, 205, 255));
+    icon(d, kInfo[p].icon, ImVec2(a.x + 24.0f * g_scale, (a.y + b.y) * 0.5f), 8.5f * g_scale, col);
+    ImFont *f = sel && bold ? bold : font;
+    const float px = 16.5f * g_scale;
+    d->AddText(f, px, ImVec2(a.x + 46.0f * g_scale, (a.y + b.y - px) * 0.5f - 1.0f * g_scale), sel ? ImGui::GetColorU32(kText) : col, T(kInfo[p].pt, kInfo[p].en));
+    ImGui::PopID();
+    return pick;
 }
 
 void draw_menu(float w, float h) {
-    // fundo escurecido por cima do jogo
-    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), g_launcher ? IM_COL32(24, 20, 18, 255) : IM_COL32(0, 0, 0, 150));
-    const float mw = std::min(w * 0.92f, std::max(h * 1.25f, 640.0f * g_scale)), mh = std::min(h * 0.9f, h * 0.86f);
-    ImGui::SetNextWindowPos(ImVec2(w * 0.5f, h * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(std::min(mw, w * 0.96f), mh), ImGuiCond_Always);
-    ImGui::Begin("##configuracoes", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
-    if (g_font_bold) ImGui::PushFont(g_font_bold, 0.0f);
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.52f, 0.13f, 1.0f));
-    ImGui::SetWindowFontScale(1.35f);
-    ImGui::TextUnformatted(T("Configurações", "Settings"));
-    ImGui::SetWindowFontScale(1.0f);
+    const float k = g_launcher ? 1.0f : std::min(1.0f, static_cast<float>(SDL_GetTicks() - g_opened_at) / 140.0f), ease = 1.0f - (1.0f - k) * (1.0f - k);
+    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), g_launcher ? IM_COL32(11, 12, 18, 255) : IM_COL32(4, 5, 9, static_cast<int>(170.0f * ease)));
+    const ImVec2 size(std::min(w * 0.94f, 1120.0f * g_scale), std::min(h * 0.92f, 660.0f * g_scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ease);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::SetNextWindowPos(ImVec2(w * 0.5f, h * 0.5f + (1.0f - ease) * 14.0f * g_scale), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+    ImGui::Begin("##configuracoes", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar();
+    const bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), free = !popup && g_capture == Capture::none && !ImGui::IsAnyItemActive();
+
+    // L1 / R1 (ou Page Up / Page Down) trocam de pagina
+    int step = 0;
+    if (free && (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || ImGui::IsKeyPressed(ImGuiKey_PageDown, false))) step = 1;
+    if (free && (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_PageUp, false))) step = -1;
+    if (step) { int p = g_page; do p = (p + step + kPages) % kPages; while (!page_visible(p)); g_page_wanted = g_focus = p; }
+
+    // ---- lateral
+    const float side = 232.0f * g_scale;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, pn_ui::kSide);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 14.0f * g_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * g_scale, 18.0f * g_scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * g_scale, 3.0f * g_scale));
+    ImGui::BeginChild("##lateral", ImVec2(side, 0), ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar(3);
     ImGui::PopStyleColor();
-    if (g_font_bold) ImGui::PopFont();
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", T("  Projeto Amaterasu Naruto UN5  -  porte de fã para PC  -  " AMATERASU_VERSAO, "  Projeto Amaterasu Naruto UN5  -  fan-made PC port  -  " AMATERASU_VERSAO));
-    ImGui::Separator();
-    const float footer = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y * 2;
-    ImGui::BeginChild("##conteudo", ImVec2(0, -footer), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
-    if (ImGui::BeginTabBar("##abas")) {
-        if (ImGui::BeginTabItem(T("  Gráficos  ###graf", "  Graphics  ###graf"))) {
-            tab_graphics();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(T("  Tela  ###tela", "  Display  ###tela"))) {
-            tab_display();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(T("  Áudio  ###audio", "  Audio  ###audio"))) {
-            tab_audio();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(T("  Controles  ###ctrl", "  Controls  ###ctrl"))) {
-            tab_controls();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(T("  Salvar  ###salvar", "  Saves  ###salvar"))) {
-            tab_saves();
-            ImGui::EndTabItem();
-        }
-        ImGui::EndTabBar();
+    ImGui::Indent(8.0f * g_scale);
+    pn_ui::text("AMATERASU", 21.0f, pn_ui::kAccent, true);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 5.0f * g_scale);
+    pn_ui::text("Naruto UN5", 14.0f, pn_ui::kDim);
+    ImGui::Unindent(8.0f * g_scale);
+    ImGui::Dummy(ImVec2(0, 10.0f * g_scale));
+    for (int p = 0; p < kPages; ++p) if (page_visible(p) && side_item(p)) g_page_wanted = p;
+    const float bh = ImGui::GetFontSize() + 16.0f * g_scale, sp = 6.0f * g_scale;
+    ImGui::SetCursorPosY(size.y - 18.0f * g_scale - bh * 2 - sp);
+    if (g_launcher) { if (pn_ui::button(T("Jogar agora", "Play now"), Kind::primary, ImVec2(-FLT_MIN, bh))) g_play = true; }
+    else if (pn_ui::button(T("Voltar ao jogo", "Back to game"), Kind::primary, ImVec2(-FLT_MIN, bh))) toggle();
+    ImGui::SetCursorPosY(size.y - 18.0f * g_scale - bh);
+    if (pn_ui::button(g_launcher ? T("Sair", "Quit") : T("Sair do jogo", "Quit game"), Kind::quiet, ImVec2(-FLT_MIN, bh))) { if (g_launcher) quit_program(false); else g_confirm_quit = true; }
+    if (g_confirm_quit) { ImGui::OpenPopup("###sair"); g_confirm_quit = false; }
+    if (confirm("sair", T("Sair do jogo?", "Quit the game?"), T("O que não foi salvo no memory card do UN5 será perdido. A expansão guarda o ponto sozinha.", "Anything not saved to UN5's memory card will be lost. The expansion keeps its point by itself."), T("Sair", "Quit"))) quit_program(false);
+    ImGui::EndChild();
+    ImGui::SameLine(0, 0);
+
+    // ---- pagina
+    if (g_page_wanted >= 0 && g_page_wanted != g_page) { g_page = g_page_wanted; ImGui::SetNextWindowScroll(ImVec2(0, 0)); }
+    g_page_wanted = -1;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(26.0f * g_scale, 20.0f * g_scale));
+    const float foot = 34.0f * g_scale;
+    ImGui::BeginChild("##pagina", ImVec2(0, size.y - foot), ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+    const PageInfo &info = kInfo[g_page];
+    pn_ui::page_title(g_page == kHome ? T("Bem-vindo de volta", "Welcome back") : T(info.pt, info.en), T(info.pt_sub, info.en_sub));
+    switch (g_page) {
+    case kHome: page_home(); break;
+    case kHeroes: pn_heroes::tab(g_launcher); break;
+    case kGraphics: page_graphics(); break;
+    case kDisplay: page_display(); break;
+    case kAudio: page_audio(); break;
+    case kControls: page_controls(); break;
+    case kSaves: page_saves(); break;
+    default: page_about(); break;
     }
     ImGui::EndChild();
-    ImGui::Separator();
-    if (g_launcher) {
-        const float bw = ImGui::GetFontSize() * 9.0f;
-        if (ImGui::Button(T("Salvar", "Save"), ImVec2(bw, 0))) {
-            save();
-            toast(T("Configurações salvas", "Settings saved"), 2500);
-        }
-        ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.86f, 0.44f, 0.10f, 1.0f));
-        if (ImGui::Button(T("Jogar agora", "Play now"), ImVec2(bw * 1.4f, 0))) g_play = true;
-        ImGui::PopStyleColor();
-        const float ew = ImGui::CalcTextSize(T("  Sair  ", "  Quit  ")).x + ImGui::GetStyle().FramePadding.x * 2;
-        ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - ew);
-        if (ImGui::Button(T("  Sair  ", "  Quit  "))) {
-            SDL_Event quit{};
-            quit.type = SDL_QUIT;
-            SDL_PushEvent(&quit);
-        }
-        ImGui::End();
-        return;
-    }
-    if (ImGui::Button(T("  Salvar e voltar ao jogo  ", "  Save and return to game  "))) toggle();
-    ImGui::SameLine();
-    if (ImGui::Button(T("  Captura (F9)  ", "  Capture (F9)  "))) mark_problem();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", T("Salva a imagem do jogo na pasta capturas, para mostrar um defeito", "Saves the game image to the \"capturas\" folder, to report a problem"));
-    const float quit_w = ImGui::CalcTextSize(T("  Sair do jogo  ", "  Quit game  ")).x + ImGui::GetStyle().FramePadding.x * 2;
-    ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - quit_w);
-    if (ImGui::Button(T("  Sair do jogo  ", "  Quit game  "))) g_confirm_quit = true;
-    if (g_confirm_quit) {
-        ImGui::OpenPopup("###sair");
-        g_confirm_quit = false;
-    }
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    if (ImGui::BeginPopupModal(T("Sair do jogo?###sair", "Quit the game?###sair"), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
-        ImGui::TextUnformatted(T("O que não foi salvo no memory card do jogo será perdido.", "Anything not saved to the game's memory card will be lost."));
-        ImGui::Spacing();
-        if (ImGui::Button(T("  Sair  ", "  Quit  "))) {
-            save();
-            SDL_Event quit{};
-            quit.type = SDL_QUIT;
-            SDL_PushEvent(&quit);
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(T("  Cancelar  ", "  Cancel  ")) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-    }
+
+    // ---- rodape
+    const ImVec2 at(ImGui::GetWindowPos().x + side + 26.0f * g_scale, ImGui::GetWindowPos().y + size.y - foot + 8.0f * g_scale);
+    ImDrawList *d = ImGui::GetWindowDrawList();
+    const char *keys = T("F1  fechar      L1 / R1  mudar de página      F9  foto da tela", "F1  close      L1 / R1  change page      F9  screenshot");
+    d->AddText(g_font, 13.0f * g_scale, at, ImGui::GetColorU32(pn_ui::kDim), keys);
+    const ImVec2 v = g_font->CalcTextSizeA(13.0f * g_scale, 9999.0f, 0.0f, AMATERASU_VERSAO);
+    d->AddText(g_font, 13.0f * g_scale, ImVec2(ImGui::GetWindowPos().x + size.x - 26.0f * g_scale - v.x, at.y), ImGui::GetColorU32(pn_ui::kDim), AMATERASU_VERSAO);
+
     // Bola / B fora de qualquer item ativo: volta ao jogo
-    if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) && !ImGui::IsAnyItemActive() && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && g_capture == Capture::none)
-        toggle();
+    if (free && !g_launcher && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) toggle();
     ImGui::End();
+    ImGui::PopStyleVar();
 }
 
 void draw_corner(float w) {
     const int fast = fast_speed();
     std::string text;
     if (g_cfg.show_fps) text += std::to_string(static_cast<int>(ImGui::GetIO().Framerate + 0.5f)) + " fps\n";
-    if (fast > 1) text += ">> " + std::to_string(fast) + "x\n";
+    if (fast > 1 && !pn_capitulo::navigating()) text += ">> " + std::to_string(fast) + "x\n";
     if (SDL_GetTicks() < g_toast_until) text += g_toast + "\n";
     if (text.empty()) return;
     text.pop_back();
@@ -1454,7 +1431,18 @@ void draw_corner(float w) {
     d->AddText(ImVec2(a.x + pad, a.y + 0.7f * pad), IM_COL32(240, 240, 240, 255), text.c_str());
 }
 
-bool overlay_wants() { return g_imgui && (g_open.load() || g_cfg.show_fps || fast_speed() > 1 || SDL_GetTicks() < g_toast_until); }
+bool overlay_wants() {
+    using ps2::salvar::Aviso;
+    switch (ps2::salvar::take_notice()) {
+    case Aviso::salvando: toast(T("Salvando...", "Saving..."), 15000); break;
+    case Aviso::salvou: toast(T("Jogo salvo", "Game saved"), 2500); break;
+    case Aviso::carregando: toast(T("Carregando o último save...", "Loading your latest save..."), 15000); break;
+    case Aviso::carregou: toast(T("Último save carregado", "Latest save loaded"), 2500); break;
+    case Aviso::parou: g_toast_until = 0; break;
+    default: break;
+    }
+    return g_imgui && (g_open.load() || pn_capitulo::wants() || pn_heroes::active() || g_cfg.show_fps || fast_speed() > 1 || SDL_GetTicks() < g_toast_until);
+}
 
 void overlay_draw(WGPUDevice device, WGPUQueue, WGPUTextureFormat format, WGPURenderPassEncoder pass, std::uint32_t width, std::uint32_t height) {
     if (!g_imgui_gpu) {
@@ -1472,11 +1460,13 @@ void overlay_draw(WGPUDevice device, WGPUQueue, WGPUTextureFormat format, WGPURe
     const float scale = std::clamp(static_cast<float>(height) / 720.0f, 0.75f, 3.0f);
     if (std::fabs(scale - g_scale) > 0.01f) {
         g_scale = scale;
-        setup_style(scale);
+        pn_ui::apply_style(scale);
     }
     ImGui_ImplWGPU_NewFrame();
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
+    pn_capitulo::draw(static_cast<float>(width), static_cast<float>(height), g_font, g_font_bold, g_scale);
+    pn_heroes::draw(static_cast<float>(width), static_cast<float>(height));
     if (g_open.load()) draw_menu(static_cast<float>(width), static_cast<float>(height));
     if (g_open.load() && !g_launcher && !ImGui::IsAnyItemActive()) save();  // grava assim que a opcao muda
     draw_corner(static_cast<float>(width));
@@ -1494,7 +1484,7 @@ void attach_gpu(SDL_Window *window) {
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    make_base_style();
+    pn_ui::base_style();
     const char *windir = std::getenv("WINDIR");
     const std::string fonts = std::string(windir ? windir : "C:\\Windows") + "\\Fonts\\";
     std::error_code ec;
@@ -1502,8 +1492,26 @@ void attach_gpu(SDL_Window *window) {
     if (std::filesystem::exists(fonts + "segoeuib.ttf", ec)) g_font_bold = io.Fonts->AddFontFromFileTTF((fonts + "segoeuib.ttf").c_str(), 20.0f);
     if (!g_font) g_font = io.Fonts->AddFontDefault();
     io.FontDefault = g_font;
+    pn_ui::font = g_font;
+    pn_ui::bold = g_font_bold;
     if (!ImGui_ImplSDL2_InitForOther(window)) return;
     g_imgui = true;
+    pn_capitulo::english = english;
+    pn_capitulo::volume = [] { return g_cfg.mute ? 0.0f : static_cast<float>(g_cfg.volume) / 100.0f; };
+    pn_capitulo::toast = [](const std::string &t) { toast(t, 6000); };
+    pn_capitulo::close_menu = [] { if (g_open.load()) toggle(); };
+    pn_heroes::english = english;
+    pn_heroes::volume = pn_capitulo::volume;
+    pn_heroes::menu_open = [] { return g_open.load(); };
+    pn_heroes::speed = [] { return g_fast.load(std::memory_order_relaxed) ? g_cfg.fast_speed : 1; };
+    pn_heroes::toast = pn_capitulo::toast;
+    pn_heroes::close_menu = pn_capitulo::close_menu;
+    pn_heroes::window = [] { return g_window; };
+    pn_heroes::open_audio = [](const SDL_AudioSpec &want, SDL_AudioSpec &have) {
+        SDL_AudioDeviceID d = 0;
+        if (!g_cfg.audio_device.empty()) d = SDL_OpenAudioDevice(g_cfg.audio_device.c_str(), 0, &want, &have, 0);
+        return d ? d : SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+    };
     ps2::gs::gpu::set_overlay(overlay_wants, overlay_draw);
     apply_vsync();
     toast(T("F1: configurações (gráficos, tela, áudio, controles)", "F1: settings (graphics, display, audio, controls)"), 7000);
@@ -1562,6 +1570,12 @@ bool process_event(const SDL_Event &e) {
         return true;
     }
     if (!g_imgui) return false;
+    if (!g_open.load() && pn_capitulo::scene()) {
+        std::uint16_t bits = 0;
+        if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) bits = key_bits(e.key.keysym.scancode);
+        if (e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERBUTTONUP) bits = pad_bits(e.cbutton.button);
+        if (pn_capitulo::process_event(e, (bits >> 14) & 1, (bits >> 3) & 1)) return true;
+    }
     if (g_open.load()) {
         ImGui_ImplSDL2_ProcessEvent(&e);
         switch (e.type) {
@@ -1578,9 +1592,9 @@ bool process_event(const SDL_Event &e) {
 
 // redesenha o ultimo quadro com o menu enquanto o jogo esta pausado (~60 vezes por segundo)
 void redraw_if_paused() {
-    if (!g_open.load()) return;
+    if (!paused()) return;
     const Uint32 now = SDL_GetTicks();
-    if (now - g_last_again < 16) return;
+    if (now - g_last_again < 16u) return;
     g_last_again = now;
     ps2::gs::present_again();
 }

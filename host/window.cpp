@@ -1,5 +1,9 @@
 #include "window.hpp"
 #include "pn_menu.hpp"
+#include "pn_capitulo.hpp"
+#include "pn_heroes.hpp"
+#include "pn_dialogo.hpp"
+#include "pn_ritmo.hpp"
 
 namespace pn_hd { void toggle_live(); bool live(); }  // [Projeto N] texturas HD (runtime/src/gs/pn_texhash.cpp)
 namespace ps2::gs { void pn_mark(); }  // [Projeto N] F9: marca no log (runtime/src/gs/gs.cpp)
@@ -77,7 +81,6 @@ SDL_GameController *g_pads[2] = {};
 void pn_hd_toggle() { ::pn_hd::toggle_live(); }
 bool g_pn_stats = std::getenv("PN_INFO") != nullptr;  // [Projeto N] F3 mostra/esconde os detalhes no titulo
 std::uint32_t g_tex_w = 0, g_tex_h = 0;
-std::uint64_t g_last = 0;
 std::vector<std::uint32_t> g_pixels;
 bool g_gpu_present = false;
 
@@ -183,7 +186,22 @@ void poll_port(int port) {
     std::uint16_t pressed = 0;
     std::uint8_t l2 = 0xFF, r2 = 0xFF;
     std::uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
-    const bool menu = pn_menu::is_open();  // [Projeto N] com o menu aberto o jogo nao recebe nada
+    if (port == 0 && pn_heroes::active()) {  // [Projeto N] o Heroes 3 esta aberto: os botoes sao dele
+        std::uint16_t b = 0;
+        if (!pn_menu::is_open()) {
+            const Uint8 *keys = SDL_GetKeyboardState(nullptr);
+            b = static_cast<std::uint16_t>(g_latched[0] | pn_menu::keyboard_buttons(keys));
+            pn_menu::keyboard_sticks(keys, lx, ly, rx, ry);
+            if (pad) {
+                b |= pn_menu::pad_buttons(pad, l2, r2);
+                if (lx == 0x80) lx = axis(pad, SDL_CONTROLLER_AXIS_LEFTX);
+                if (ly == 0x80) ly = axis(pad, SDL_CONTROLLER_AXIS_LEFTY);
+            }
+        }
+        pn_heroes::input(b, lx, ly);
+        l2 = r2 = 0xFF; lx = ly = rx = ry = 0x80;
+    }
+    const bool menu = pn_heroes::active() || pn_menu::is_open() || pn_capitulo::scene() || pn_capitulo::navigating();  // [Projeto N] com o menu aberto (ou numa cena) o jogo nao recebe nada
     if (!menu) pressed |= g_latched[port];
     g_latched[port] = 0;
     if (port == 0 && !menu) {
@@ -217,6 +235,7 @@ bool g_quit = false;  // [Projeto N] janela fechada
 
 // [Projeto N] fim do programa: abre de novo se o jogador pediu para reiniciar
 [[noreturn]] void leave(int code) {
+    pn_heroes::shutdown();
     if (pn_menu::restart_wanted() && pn_menu::on_restart) pn_menu::on_restart();
     std::fflush(nullptr);
     std::_Exit(code);
@@ -224,12 +243,15 @@ bool g_quit = false;  // [Projeto N] janela fechada
 
 void poll() {
     pn_menu::run_deferred();  // [Projeto N]
+    pn_dialogo::poll();
+    pn_ritmo::set_window(g_window);
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_QUIT) {
             pn_menu::save();
             ps2::halt("window closed");
             g_quit = true;
+            pn_heroes::shutdown();
             pn_menu::release_pause();  // [Projeto N] com o menu aberto o jogo ficava parado e nunca terminava
         }
         if (pn_menu::process_event(e)) continue;  // [Projeto N] menu de configuracoes (F1/Esc/PS), F4, F11
@@ -261,6 +283,7 @@ void poll() {
                     pad = nullptr;
                 }
     }
+    pn_heroes::tick();
     poll_port(0);
     poll_port(1);
     pn_menu::poll_hotkeys(g_pads[0], g_pads[1]);  // [Projeto N]
@@ -301,38 +324,20 @@ struct PaceTimer {
     }
 };
 
+std::atomic<bool> g_pace_restart{false};
+
 void pace() {
     const PaceTimer timer;
     if (pn_menu::is_open()) {  // [Projeto N] o som esta pausado: nao espera a fila esvaziar
         SDL_Delay(16);
+        g_pace_restart = true;
         return;
     }
-    if (const int speed = pn_menu::fast_speed(); speed > 1) {  // [Projeto N] avanco rapido: o relogio e o do PC, sem som
-        static std::uint64_t next = 0;
-        const std::uint64_t frequency = SDL_GetPerformanceFrequency(), period = frequency / static_cast<std::uint64_t>((ps2::g_options.pal ? 50 : 60) * speed);
-        std::uint64_t now = SDL_GetPerformanceCounter();
-        if (next + period * 4 < now || next > now + period * 4) next = now;
-        while (now < next) {
-            if (next - now > frequency / 500) SDL_Delay(1);
-            now = SDL_GetPerformanceCounter();
-        }
-        next += period;
-        return;
-    }
-    if (g_audio) {
-        // The audio device clock paces emulation: wait while more than ~80 ms of sound is queued.
-        while (SDL_GetQueuedAudioSize(g_audio) > 80 * kAudioBytesPerMs && !ps2::halted() && !pn_menu::is_open()) SDL_Delay(1);
-        return;
-    }
-    const std::uint64_t frequency = SDL_GetPerformanceFrequency();
-    const std::uint64_t period = frequency / (ps2::g_options.pal ? 50 : 60);
-    const std::uint64_t now = SDL_GetPerformanceCounter();
-    if (g_last && now - g_last < period) {
-        SDL_Delay(static_cast<Uint32>((period - (now - g_last)) * 1000 / frequency));
-        g_last += period;
-    } else {
-        g_last = now;
-    }
+    static pn_ritmo::Clock clock("UN5");
+    const double hz = ps2::g_options.pal ? 50.0 : 60.0 / 1.001;
+    const int speed = pn_menu::fast_speed();
+    if (g_pace_restart.exchange(false)) clock.reset();
+    clock.wait(hz * speed, speed == 1, [] { return ps2::halted() || pn_menu::is_open(); });
 }
 
 double process_cpu_seconds() {
@@ -429,11 +434,11 @@ void on_vblank() {
 
 void queue_audio(const std::int16_t *samples, std::size_t frames) {
     if (pn_menu::is_open() || pn_menu::fast_speed() > 1) return;  // [Projeto N]
-    if (SDL_GetQueuedAudioSize(g_audio) > 500 * kAudioBytesPerMs) return;
     static thread_local std::vector<std::int16_t> scaled;  // [Projeto N] volume / mudo do menu
     scaled.assign(samples, samples + frames * 2);
     pn_menu::scale_audio(scaled.data(), scaled.size());
-    SDL_QueueAudio(g_audio, scaled.data(), static_cast<Uint32>(frames * 4));
+    static pn_ritmo::Feed feed;
+    feed.push(g_audio, scaled.data(), frames, 48000);
 }
 
 }
@@ -505,8 +510,9 @@ int run_window(const std::function<int()> &emulate) {
         if (speed < 2 || ++skipped % static_cast<unsigned>(speed) == 0) ps2::post_present();
         pace();
         pn_menu::on_ee_vblank();
-        while (pn_menu::paused() && !pn_menu::step_frame()) {  // [Projeto N] jogo parado com o menu aberto
+        while (pn_menu::paused() && !pn_menu::step_frame() && !ps2::halted()) {  // [Projeto N] jogo parado com o menu aberto
             SDL_Delay(5);
+            g_pace_restart = true;
             pn_menu::on_ee_vblank();
         }
     };
@@ -518,6 +524,7 @@ int run_window(const std::function<int()> &emulate) {
     std::atomic<bool> done{false};
     int result = 0;
     std::thread emulation([&] {
+        SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);
         result = emulate();
         done.store(true);
         ps2::wake_render_thread();
@@ -532,7 +539,9 @@ int run_window(const std::function<int()> &emulate) {
             leave(0);
         }
         if (ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, 8.0) == ps2::Rendered::idle) {
-            if (pn_menu::paused() && g_gpu_present) pn_menu::redraw_if_paused();  // [Projeto N] menu com o jogo parado
+            if (pn_heroes::active() && g_gpu_present) {  // uma apresentacao por quadro do Heroes 3, na hora em que ele fica pronto
+                if (pn_heroes::wait_picture(pn_menu::is_open() ? 8u : 24u) || pn_menu::is_open()) pn_menu::draw_launcher();
+            } else if (pn_menu::paused() && g_gpu_present) pn_menu::redraw_if_paused();  // [Projeto N] menu com o jogo parado
             else ps2::wait_render_work(4);
         }
     }

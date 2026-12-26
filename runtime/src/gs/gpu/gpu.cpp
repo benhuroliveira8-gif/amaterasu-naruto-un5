@@ -11,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -1695,7 +1696,11 @@ void pn_hd_poll() {
     }
     pn_hd::Loaded l;
     bool any = false;
-    while (pn_hd::pop_ready(l)) {
+    // no maximo ~24 MB a cada 10 ms: uma cena nova nao segura a imagem enquanto as texturas HD chegam
+    static std::uint64_t sent = 0;
+    static std::chrono::steady_clock::time_point since{};
+    if (const auto now = std::chrono::steady_clock::now(); now - since > std::chrono::milliseconds(10)) { since = now; sent = 0; }
+    while (sent < (6u << 20) && pn_hd::pop_ready(l)) {
         if (!l.w) {
             g_hd_map[l.name].failed = true;
             continue;
@@ -1720,6 +1725,7 @@ void pn_hd_poll() {
         t.h = l.h;
         t.requested = true;
         g_hd_used += words;
+        sent += words;
         any = true;
     }
     if (any) ++g_setup_generation;

@@ -29,6 +29,15 @@ UPDATING
 BRAZILIAN PORTUGUESE TRANSLATION
   Set the game to SPANISH and turn on F1 > Graphics > "Game in Portuguese".
 
+SAVING IN THE GAME
+  Stand on the light on the map and press Cross: it saves at once. "Load Game"
+  opens your latest save. To pick slots as on the PS2, turn this off in F1, Saves.
+
+HEROES 3 EXPANSION (optional)
+  The story goes on in Ultimate Ninja Heroes 3, from your own European PSP game
+  (ULES-01407), which is not included. With the game open: F1, Heroes 3 page,
+  pick your ISO. The Portuguese translation can be turned off on the same page.
+
 HD TEXTURES (optional)
   All credit to yamijpg. Download the pack from the author's page:
   https://gbatemp.net/threads/naruto-shippuden-ultimate-ninja-5-sles-55605-hd-texture-pack.683847/

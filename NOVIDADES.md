@@ -1,5 +1,24 @@
 # Novidades
 
+## 1.2.0-beta
+Expansão da história:
+- **Ultimate Ninja Heroes 3 dentro do projeto**: a história continua com o seu próprio jogo de PSP (ULES-01407), aberto pelo F1 e sem sair da janela
+- Heroes 3 em português do Brasil: história, menus, golpes, missões, legendas e palavras das imagens. É opcional (F1 > Expansão Heroes 3)
+- Logo, letras e texturas refeitas em alta resolução no seu PC. O pacote HD de MESKH4H4, baixado à parte, também funciona
+
+Ultimate Ninja 5:
+- **"Carregar jogo" abre direto o save mais novo**, sem perguntas
+- **O ponto de luz do mapa salva na hora**, sem telas, e o memory card é preparado sozinho no primeiro save. Se os três espaços tiverem outras partidas, o jogo pergunta. Dá para voltar ao jeito do PS2 em F1 > Salvar
+
+Menu e desempenho:
+- Menu F1 redesenhado, com página inicial e navegação pelo controle (L1/R1)
+- Corrigidas as paradinhas de até 50 ms que apareciam no Windows
+- Quadros no ritmo da tela nos dois jogos; o log mostra quedas (linhas [ritmo])
+- Escolher arquivos e pastas não trava mais a imagem
+
+Corrigido:
+- Depois de restaurar uma cópia do save ou carregar um ponto antigo, o jogo volta a ler o memory card certo
+
 ## 1.0.6-beta
 Novo:
 - **Jogo em português do Brasil**: falas, menus e palavras das imagens. Deixe o jogo em espanhol; no Windows em português já vem ligado (F1 > Gráficos)
