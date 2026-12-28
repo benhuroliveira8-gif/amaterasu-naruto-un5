@@ -1,10 +1,12 @@
 #include "ipu.hpp"
+#include <atomic>
 
 #include "tables.hpp"
 #include "../dmac.hpp"
 #include "../hw.hpp"
 
 #include "ps2/state.hpp"
+#include "ps2/system.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -114,6 +116,7 @@ std::uint8_t g_intra_iq[64], g_nonintra_iq[64];
 std::uint16_t g_vqclut[16];
 std::uint16_t g_th0 = 0, g_th1 = 0;
 std::int16_t g_dc[3];
+std::atomic<std::uint64_t> g_movie{0};
 std::uint64_t g_commands[16], g_stalls = 0, g_out_qwords = 0;
 
 bool pull() {
@@ -613,6 +616,11 @@ std::uint32_t read32(std::uint32_t a) {
     }
 }
 
+bool playing() {
+    const std::uint64_t at = g_movie.load(std::memory_order_relaxed);
+    return at && frame_count() - at < 20;
+}
+
 void write32(std::uint32_t a, std::uint32_t v) {
     switch (a) {
     case 0x10002000u: {
@@ -622,6 +630,7 @@ void write32(std::uint32_t a, std::uint32_t v) {
         ++g_commands[v >> 28];
         g_command = v;
         g_last = static_cast<int>(v >> 28);
+        if ((v >> 28) == 1u || (v >> 28) == 2u) g_movie = frame_count();  // [Projeto N] IDEC / BDEC: ha um video tocando
         g_busy = g_decoding = g_interrupt = true;
         g_phase = 0;
         g_qsc = (v >> 16) & 0x1Fu;

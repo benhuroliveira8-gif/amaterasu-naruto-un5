@@ -2,6 +2,7 @@
 #include "../pn_texhash.hpp"  // [Projeto N] texturas HD
 #include "pn_texdump.hpp"  // [Projeto N] gravacao de texturas
 #include "gpu.hpp"
+#include "pn_visual.hpp"  // [Projeto N] efeitos, cores, antes e depois
 #include "ps2/system.hpp"
 #include "ps2/video.hpp"
 
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -30,12 +32,14 @@ namespace ps2::gs {
 void swizzle_tables(std::vector<std::uint32_t> &out);
 }
 
+namespace ps2::ipu { bool playing(); }
+
 namespace ps2::gs::gpu {
 
 namespace {
 
-enum Pipeline { kUpload, kCopyRead, kCopyWrite, kLoadClut, kDisplay, kRaster, kResolve, kSnapshot, kDecode, kPipelines };
-const char *const kEntryPoints[kPipelines] = {"upload", "copy_read", "copy_write", "load_clut", "display", "raster", "resolve", "snapshot", "decode"};
+enum Pipeline { kUpload, kCopyRead, kCopyWrite, kLoadClut, kDisplay, kRaster, kResolve, kSnapshot, kDecode, kFxDepth, kFxShade, kFxBright, kFxBlur, kFxApply, kPipelines };
+const char *const kEntryPoints[kPipelines] = {"upload", "copy_read", "copy_write", "load_clut", "display", "raster", "resolve", "snapshot", "decode", "fx_depth", "fx_shade", "fx_bright", "fx_blur", "fx_apply"};
 
 constexpr std::uint32_t kParamStride = 256;
 constexpr std::uint32_t kClutSlots = 2048;
@@ -68,6 +72,16 @@ WGPUBindGroupLayout g_blit_layout = nullptr;
 WGPUTextureView g_blit_smoothed = nullptr;  // imagem do SMAA ligada ao g_blit_group
 bool g_smaa_now = false;
 std::atomic<bool> g_sharp_shadows{std::getenv("PN_SOMBRA_ANTIGA") == nullptr};
+std::atomic<bool> g_aniso{std::getenv("PN_ANISO") != nullptr};               // chao e paredes nitidos de longe
+std::atomic<std::uint32_t> g_fx{std::getenv("PN_FX") ? static_cast<std::uint32_t>(std::strtoul(std::getenv("PN_FX"), nullptr, 0)) : 0u};             // efeitos na cena: brilho | sombra nos cantos << 8 | luz de contorno << 16 (0 a 255 cada)
+std::mutex g_look_mutex;
+Look g_look;
+std::atomic<float> g_split{-1.0f};
+std::atomic<int> g_before{0};  // 1 = guardar a proxima imagem, 2 = guardada
+std::atomic<std::uint32_t> g_before_options{0};
+bool g_before_room = false;    // o scratch tem lugar para a imagem de antes
+Card g_card;
+int g_screen_lines = 1080;
 WGPUBuffer g_blit_params = nullptr;
 std::uint32_t g_field = 0, g_last_width = 0, g_last_height = 0;
 bool g_have_previous = false;
@@ -90,7 +104,7 @@ struct HdTex {
 };
 WGPUBuffer g_hd = nullptr;
 std::unordered_map<std::string, HdTex> g_hd_map;
-std::uint64_t g_hd_capacity = 1, g_hd_used = 0;
+std::uint64_t g_hd_capacity = 1, g_hd_used = 0, g_hd_most = 1;  // em pontos: reservado, usado e o maximo permitido
 std::uint32_t g_hd_cap = 2;
 bool g_hd_on = false;
 std::uint32_t g_decoded_used = 0;
@@ -1142,6 +1156,8 @@ std::uint32_t make_setup(const State &st, std::uint64_t attr, std::uint32_t *w) 
     w[22] = g_clut_slot;
     if ((attr & 0x10u) && g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << (w[15] & 0xFFu)) - 1, (1 << (w[15] >> 8)) - 1))) w[0] |= 65536u;  // [Projeto N] F_RT
     if ((attr & 0x10u) && g_scale > 1 && g_sharp_shadows.load(std::memory_order_relaxed) && ((c.tex0 >> 20) & 0x3Fu) == 1u && (c.tex0 & 0x3FFFu) == 0x3800u && (c.frame & 0x1FFu) == 0) w[0] |= 131072u;  // F_SHARP
+    const std::uint32_t kind3 = static_cast<std::uint32_t>(st.prim) & 7u;
+    if ((attr & 0x110u) == 0x10u && kind3 >= 3 && kind3 <= 5 && g_aniso.load(std::memory_order_relaxed) && !(w[0] & 65536u)) w[0] |= 262144u;  // F_ANISO: triangulos da cena 3D
     if ((attr & 0x10u) && pn_tex::enabled()) {  // [Projeto N] desenho com textura: grava a textura (se veio de um envio do EE)
         const std::uint32_t ptw = w[15] & 0xFFu, pth = w[15] >> 8;
         if (!rendered(pages(w[12], w[13], w[14], 0, 0, (1 << ptw) - 1, (1 << pth) - 1))) pn_tex::on_draw(c.tex0);
@@ -1302,7 +1318,10 @@ bool init(Mode m) {
     }
     WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
     if (wgpuAdapterGetInfo(adapter, &info) == WGPUStatus_Success) {
-        std::fprintf(stderr, "[gpu] %.*s (%.*s)\n", static_cast<int>(info.device.length), info.device.data, static_cast<int>(info.description.length), info.description.data);
+        g_card.name.assign(info.device.data ? info.device.data : "", info.device.data ? info.device.length : 0);
+        g_card.integrated = info.adapterType == WGPUAdapterType_IntegratedGPU;
+        g_card.software = info.adapterType == WGPUAdapterType_CPU;
+        std::fprintf(stderr, "[gpu] %.*s (%.*s)%s\n", static_cast<int>(info.device.length), info.device.data, static_cast<int>(info.description.length), info.description.data, g_card.integrated ? " integrada" : g_card.software ? " por software" : "");
         wgpuAdapterInfoFreeMembers(info);
     }
     WGPULimits supported = WGPU_LIMITS_INIT;
@@ -1345,6 +1364,9 @@ bool init(Mode m) {
         }
     }
     if (const char *scale = std::getenv("PS2_SCALE")) g_scale = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(scale)), 1u, 5u);  // [Projeto N] ate 5x (4K)
+    if (std::getenv("PN_AUTO"))  // [Projeto N] primeira vez: conforme a placa e o monitor
+        g_scale = g_card.integrated || g_card.software ? 1u : std::clamp<std::uint32_t>(static_cast<std::uint32_t>((g_screen_lines + 447) / 448), 2u, 4u);
+    g_card.scale = g_scale;
     g_copy_words = (1u << 20) * g_scale * g_scale;
     g_tiles_per_row = (2048 * static_cast<int>(g_scale) + 15) / 16;
     g_tile_count.assign(static_cast<std::size_t>(g_tiles_per_row) * g_tiles_per_row, 0);
@@ -1359,19 +1381,24 @@ bool init(Mode m) {
     g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
     g_cache = make_buffer(static_cast<std::uint64_t>(kCacheWords) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
     g_decoded = make_buffer(static_cast<std::uint64_t>(kDecodedWords) * 4, WGPUBufferUsage_Storage);
-    {  // [Projeto N] buffer das texturas HD: ate 1 GB ou o limite da placa
+    {  // [Projeto N] texturas HD: comeca pequeno e cresce conforme o uso. Reservar 1 GB de saida pesava em PC com pouca memoria.
         g_hd_on = pn_hd::mirror();
-        std::uint64_t bytes = 16;
+        std::uint64_t bytes = 16, most = 16;
         if (g_hd_on) {
             WGPULimits lim = WGPU_LIMITS_INIT;
             wgpuDeviceGetLimits(g_device, &lim);
-            bytes = std::min<std::uint64_t>({lim.maxStorageBufferBindingSize, lim.maxBufferSize, pn_hd::has_images() ? 1ull << 30 : 64ull << 20}) & ~255ull;  // sem pacote: so os botoes
-            g_hd_cap = g_scale >= 3 ? 4u : 2u;
+            const std::uint64_t wanted = !pn_hd::has_pack() ? 128ull << 20 : g_card.integrated ? 384ull << 20 : 1ull << 30;
+            most = std::min<std::uint64_t>({lim.maxStorageBufferBindingSize, lim.maxBufferSize, wanted}) & ~255ull;
+            bytes = std::min<std::uint64_t>(most, 16ull << 20);
+            g_hd_cap = g_scale >= 3 ? 4u : g_scale == 2 ? 2u : 1u;
+            if (g_scale == 1 && !g_card.integrated) g_hd_cap = 2;
             if (const char *f = std::getenv("PN_TEX_HD_FATOR")) g_hd_cap = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(f)), 1u, 8u);
-            std::fprintf(stderr, "[pn-hd] buffer de texturas HD: %llu MB, fator maximo %ux\n", static_cast<unsigned long long>(bytes >> 20), g_hd_cap);
+            std::fprintf(stderr, "[pn-hd] memoria para texturas: %llu MB agora, ate %llu MB, fator maximo %ux\n", static_cast<unsigned long long>(bytes >> 20), static_cast<unsigned long long>(most >> 20), g_hd_cap);
         }
         g_hd_capacity = bytes / 4;
-        g_hd = make_buffer(bytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+        g_hd_most = most / 4;
+        g_hd = make_buffer(bytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc);
+        g_card.reserved = bytes;
     }
     if (const char *decode = std::getenv("PS2_DECODE")) g_decode = std::atoi(decode) != 0;
     g_cache_copy.assign(kCacheWords, 0);
@@ -1430,6 +1457,60 @@ bool init(Mode m) {
     return true;
 }
 
+// [Projeto N] Efeitos na cena 3D (gs.wgsl, fx_*). O jogo desenha o cenario e os personagens, junta o proprio brilho (textura
+// 0x3800 cobrindo a tela), desenha os golpes e por ultimo a interface (sprites com UV). Telas sem cena 3D nao passam por aqui.
+struct SceneFx {
+    int stage = 0;  // 0 cenario, 1 brilho do jogo, 2 golpes, 3 interface
+    std::uint32_t fbw = 0, zbp = 0, zpsm = 0, width = 0, height = 0;
+} g_scene_fx;
+
+void scene_effects(int moment, std::uint32_t fpsm) {
+    const std::uint32_t fx = g_fx.load(std::memory_order_relaxed), glow = fx & 255u, dark = (fx >> 8) & 255u, rim = (fx >> 16) & 255u;
+    const SceneFx &f = g_scene_fx;
+    if (fpsm > 1 || !f.fbw || f.width < 256 || f.height < 200 || f.width * f.height > 262144u || (f.width & 1u) || (moment && !glow)) return;
+    emit_all();
+    const std::uint32_t w = f.width, h = f.height;
+    const auto run = [&](Pipeline p, std::uint32_t x, std::uint32_t y, std::uint32_t step) {
+        g_commands.push_back({p, (x + 7) / 8, (y + 7) / 8, push_params({0u, f.fbw, fpsm, w, h, f.zbp, f.zpsm, step, glow, dark, rim})});
+    };
+    if (!moment) {
+        if (dark | rim) {
+            run(kFxDepth, w, h, 0);
+            run(kFxShade, w, h, 0);
+        }
+    } else {
+        run(kFxBright, w / 2, h / 2, 0);
+        run(kFxBlur, w / 2, h / 2, 0);
+        run(kFxBlur, w / 2, h / 2, 1);
+    }
+    run(kFxApply, w * g_scale, h * g_scale, static_cast<std::uint32_t>(moment));
+}
+
+void track_scene(const std::uint32_t *setup, std::uint32_t flags) {
+    SceneFx &f = g_scene_fx;
+    const bool frame = setup[1] == 0, sprite = (flags & 18u) == 18u;  // textura com UV: brilho do jogo ou interface
+    if (frame && sprite && setup[12] == 0x3800u) {
+        if (!f.stage) f.stage = 1;
+        return;
+    }
+    if (frame && !f.stage && (flags & 512u) && !(flags & 32u)) {  // cenario: guarda onde esta a profundidade
+        f.fbw = setup[2];
+        f.zbp = setup[5];
+        f.zpsm = setup[6];
+        f.width = (setup[10] >> 16) + 1;
+        f.height = (setup[11] >> 16) + 1;
+    }
+    if (f.stage == 1) {
+        f.stage = 2;
+        scene_effects(0, 0);
+    }
+    if (f.stage == 2 && (sprite || !frame)) {
+        f.stage = 3;
+        scene_effects(1, 0);
+    }
+    if (!frame) f.stage = 0;
+}
+
 void draw(const State &st, const Vertex *v, int count) {
     if (g_image.active && !g_image.pending.empty()) flush_image();
     std::uint64_t attr = st.prim;
@@ -1453,6 +1534,7 @@ void draw(const State &st, const Vertex *v, int count) {
     }
     const std::uint32_t *setup = cache.setup;
     const std::uint32_t flags = cache.flags;
+    if (g_fx.load(std::memory_order_relaxed)) track_scene(setup, flags);
     const bool fst = flags & 16u, iip = flags & 1u;
     const int ofx = static_cast<int>(c.xyoffset & 0xFFFFu), ofy = static_cast<int>((c.xyoffset >> 32) & 0xFFFFu);
     const int scax0 = static_cast<int>(setup[10] & 0xFFFFu), scax1 = static_cast<int>(setup[10] >> 16);
@@ -1686,6 +1768,32 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
 
 void texflush() { ++g_texflushes; }
 
+// [Projeto N] buffer das texturas HD maior, com o que ja estava nele
+bool grow_hd(std::uint64_t words) {
+    if (g_hd_used + words > g_hd_most) return false;
+    flush_all();
+    submit();
+    std::uint64_t size = g_hd_capacity;
+    while (size < g_hd_used + words) size *= 2;
+    size = std::min(size, g_hd_most);
+    WGPUBuffer bigger = make_buffer(size * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc);
+    if (!bigger) return false;
+    if (g_hd_used) {
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
+        wgpuCommandEncoderCopyBufferToBuffer(enc, g_hd, 0, bigger, 0, g_hd_used * 4);
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+        wgpuQueueSubmit(g_queue, 1, &cmd);
+        wgpuCommandBufferRelease(cmd);
+        wgpuCommandEncoderRelease(enc);
+    }
+    wgpuBufferRelease(g_hd);
+    g_hd = bigger;
+    g_hd_capacity = size;
+    rebuild_group();
+    std::fprintf(stderr, "[pn-hd] memoria para texturas: %llu MB\n", static_cast<unsigned long long>(size >> 18));
+    return true;
+}
+
 // [Projeto N] manda para a GPU as texturas HD que terminaram de carregar
 void pn_hd_poll() {
     if (!g_hd_on) return;
@@ -1706,11 +1814,11 @@ void pn_hd_poll() {
             continue;
         }
         const std::uint64_t words = static_cast<std::uint64_t>(l.w) * l.h;
-        if (words > g_hd_capacity) {
+        if (words > g_hd_most) {
             g_hd_map[l.name].failed = true;
             continue;
         }
-        if (g_hd_used + words > g_hd_capacity) {  // cheio: esvazia tudo; as texturas voltam a ser pedidas quando aparecerem
+        if (g_hd_used + words > g_hd_capacity && !grow_hd(words)) {  // cheio: esvazia tudo; as texturas voltam a ser pedidas quando aparecerem
             flush_all();
             submit();
             for (auto &kv : g_hd_map)
@@ -1729,6 +1837,9 @@ void pn_hd_poll() {
         any = true;
     }
     if (any) ++g_setup_generation;
+    const std::lock_guard<std::mutex> lock(g_look_mutex);
+    g_card.textures = g_hd_used * 4;
+    g_card.reserved = g_hd_capacity * 4;
 }
 
 void flush() {
@@ -1874,7 +1985,7 @@ bool bind_smoothed(WGPUTextureView smoothed) {
     be[0].size = WGPU_WHOLE_SIZE;
     be[1].binding = 1;
     be[1].buffer = g_blit_params;
-    be[1].size = 32;
+    be[1].size = 64;
     be[2].binding = 2;
     be[2].textureView = smoothed;
     WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
@@ -1989,7 +2100,7 @@ bool attach_surface(const SurfaceTarget &target) {
     g_blit_raw = wgpuDeviceCreateRenderPipeline(g_device, &rd);
     wgpuShaderModuleRelease(module);
     wgpuPipelineLayoutRelease(pipeline_layout);
-    g_blit_params = make_buffer(32, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+    g_blit_params = make_buffer(64, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
     return g_blit != nullptr && g_blit_raw != nullptr && bind_smoothed(smaa::prepare(g_device, g_queue, 0, 0));
 }
 
@@ -2003,6 +2114,26 @@ void resize_surface(std::uint32_t width, std::uint32_t height) {
 
 bool has_surface() { return g_surface != nullptr; }
 
+void set_look(const Look &look) {
+    const std::lock_guard<std::mutex> lock(g_look_mutex);
+    g_look = look;
+}
+void keep_before() { g_before = 1; }
+bool before_ready() { return g_before.load() == 2; }
+void set_split(float split, std::uint32_t before_options) {
+    g_split = split;
+    g_before_options = before_options;
+    if (split < 0.0f) g_before = 0;
+}
+Card card() {
+    const std::lock_guard<std::mutex> lock(g_look_mutex);
+    return g_card;
+}
+void set_screen_lines(int lines) { g_screen_lines = lines; }
+void set_scene_effects(std::uint32_t packed) { g_fx.store(packed); }
+void set_aniso(bool on) {  // refaz os setups ja guardados
+    if (g_aniso.exchange(on) != on) ++g_setup_generation;
+}
 void set_sharp_shadows(bool on) { g_sharp_shadows.store(on); }  // [Projeto N] vale na hora: a sombra e refeita a cada quadro
 
 // [Projeto N] menu por cima da imagem e vsync
@@ -2021,9 +2152,25 @@ void set_vsync(bool on) {
     }
 }
 
+// [Projeto N] a imagem de antes ocupa mais um campo no scratch, so enquanto a comparacao esta aberta
+void before_room(bool on) {
+    if (g_before_room == on) return;
+    submit();
+    wgpuBufferRelease(g_scratch);
+    g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + (on ? 3ull : 2ull) * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
+    g_before_room = on;
+    g_have_previous = false;
+    rebuild_group();
+    if (g_blit_group) wgpuBindGroupRelease(g_blit_group);
+    g_blit_group = nullptr;
+    WGPUTextureView view_now = g_blit_smoothed;
+    bind_smoothed(view_now);
+}
+
 bool present(const DisplaySource &src) {
     if (!g_surface) return false;
     flush_all();
+    before_room(g_before.load() != 0);
     const std::uint32_t current = field_base(g_field), previous = field_base(g_field + 1);
     static const bool weave_off = std::getenv("PS2_NO_DEINTERLACE") != nullptr;
     const bool blend = src.halved && g_have_previous && g_last_width == src.width && g_last_height == src.height && !weave_off;
@@ -2035,7 +2182,19 @@ bool present(const DisplaySource &src) {
     std::uint32_t options = ps2::video_options();
     if ((options & 4u) && !bind_smoothed(smaa::prepare(g_device, g_queue, src.width * g_scale, src.height * g_scale))) options = (options & ~4u) | 1u;  // sem SMAA: usa a rapida
     g_smaa_now = (options & 4u) != 0;
-    const std::uint32_t blit[8] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), options};
+    if (g_before.load() == 1) {  // [Projeto N] antes e depois: a mesma imagem tambem no fim do scratch
+        const std::uint32_t copy = push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u, field_base(0) + 2 * g_field_words, src.field});
+        g_commands.push_back({kDisplay, (src.width * g_scale + 7) / 8, (src.height * g_scale + 7) / 8, copy});
+        g_before = 2;
+    }
+    Look look;
+    {
+        const std::lock_guard<std::mutex> lock(g_look_mutex);
+        look = g_look;
+    }
+    const float split = g_before.load() == 2 ? g_split.load() : -1.0f;
+    const std::uint32_t blit[16] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), options,
+                                    f2u(look.brightness), f2u(look.contrast), f2u(look.saturation), f2u(look.warmth), f2u(ipu::playing() ? look.video : 0.0f), f2u(split), field_base(0) + 2 * g_field_words, g_before_options.load()};
     wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, blit, sizeof blit);
     ++g_field;
     g_have_previous = true;

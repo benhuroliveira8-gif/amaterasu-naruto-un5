@@ -477,6 +477,7 @@ const F_AEM: u32 = 32768u;
 var<private> resampled: bool = false;  // copia com escala perto de 1 (448 linhas para 512): le cada amostra no lugar certo
 var<private> stretched: bool = false;  // textura que nao cai 1:1 na tela
 const F_SHARP: u32 = 131072u;  // [Projeto N] sombra dos personagens (256x256 ampliada para a tela): usa todas as amostras
+const F_ANISO: u32 = 262144u;  // [Projeto N] varias leituras ao longo da direcao em que a textura fica mais "esticada" (chao visto de longe)
 const F_RT: u32 = 65536u;  // [Projeto N] textura desenhada pelo proprio jogo, com SCALE x SCALE amostras diferentes por texel
 
 fn load_setup(at: u32) -> Setup {
@@ -777,6 +778,39 @@ struct Attr {
     z: u32,
 }
 
+var<private> aniso_du: vec3<f32>;  // variacao de s, t, q na tela, por amostra, em x
+var<private> aniso_dv: vec3<f32>;  // e em y
+var<private> aniso_on: bool = false;
+
+// Media de ate 8 leituras no eixo maior da area da textura que esta amostra cobre
+fn sample_aniso(s: Setup, u: f32, v: f32, k: u32, st: vec2<f32>, q: f32) -> u32 {
+    let size = vec2<f32>(f32(1u << s.tw), f32(1u << s.th));
+    var dense = vec2<f32>(1.0);
+    if (s.hd != 0xFFFFFFFFu) {
+        dense = max(vec2<f32>(f32(s.hdsize & 0xFFFFu) / f32(max(s.hdreg & 0xFFFFu, 1u)), f32(s.hdsize >> 16u) / f32(max(s.hdreg >> 16u, 1u))), vec2<f32>(1.0));
+    }
+    let dx = (aniso_du.xy - st * aniso_du.z) / q * size;
+    let dy = (aniso_dv.xy - st * aniso_dv.z) / q * size;
+    let lx = length(dx * dense);
+    let ly = length(dy * dense);
+    var major = dx;
+    if (ly > lx) {
+        major = dy;
+    }
+    let taps = clamp(i32(ceil(max(lx, ly) - 0.25)), 1, 8);
+    if (taps <= 1) {
+        return sample(s, u, v, k);
+    }
+    var sum = vec4<f32>(0.0);
+    for (var i = 0; i < taps; i = i + 1) {
+        let at = (f32(i) + 0.5) / f32(taps) - 0.5;
+        let c = sample(s, u + major.x * at, v + major.y * at, k);
+        sum = sum + vec4<f32>(f32(c & 0xFFu), f32((c >> 8u) & 0xFFu), f32((c >> 16u) & 0xFFu), f32(c >> 24u));
+    }
+    let o = vec4<u32>(sum / f32(taps) + 0.5);
+    return o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
+}
+
 fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
     if (x < s.scax0 || x > s.scax1 || y < s.scay0 || y > s.scay1) {
         return;
@@ -843,7 +877,12 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
         if (stretched) {
             tk = 0u;
         }
-        let t = sample(s, u, v, tk);
+        var t = 0u;
+        if (aniso_on) {
+            t = sample_aniso(s, u, v, tk, vec2<f32>(at.s, at.t) / at.q, at.q);
+        } else {
+            t = sample(s, u, v, tk);
+        }
         let tr = i32(t & 0xFFu);
         let tg = i32((t >> 8u) & 0xFFu);
         let tb = i32((t >> 16u) & 0xFFu);
@@ -1065,6 +1104,7 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
     var at: Attr;
     stretched = false;
     resampled = false;
+    aniso_on = false;
     switch kind {
         case 0u {
             let x0 = fat(p + 4u);
@@ -1091,6 +1131,13 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             let c0 = vertex_attr(p, 0u);
             let c = c0 + (vertex_attr(p, 1u) - c0) * w1 + (vertex_attr(p, 2u) - c0) * w2;
             let t = vertex_tex(p, 0u) * w0 + vertex_tex(p, 1u) * w1 + vertex_tex(p, 2u) * w2;
+            if (has(s, F_ANISO) && !stretched && t.z != 0.0) {
+                let e1 = (vertex_tex(p, 1u) - vertex_tex(p, 0u)).xyz * inv / f32(SCALE);
+                let e2 = (vertex_tex(p, 2u) - vertex_tex(p, 0u)).xyz * inv / f32(SCALE);
+                aniso_du = e1 * (y2 - y0) + e2 * (y0 - y1);
+                aniso_dv = e1 * (x0 - x2) + e2 * (x1 - x0);
+                aniso_on = true;
+            }
             at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w, z_at(p, fat(p + 25u) * w1 + fat(p + 26u) * w2));
         }
         case 1u {
@@ -1269,4 +1316,197 @@ fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) l
         }
         shade_at(p, s, x, y, k, px, py);
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// [Projeto N] Efeitos na cena 3D, sem mexer na interface (barras de vida, textos). Dois momentos:
+//   1. cenario e personagens prontos: sombra nos cantos e luz de contorno, pela profundidade; guarda a cor da cena
+//   2. golpes desenhados (faiscas, chakra, fogo), antes da interface: brilha o que apareceu desde o momento 1
+// Trabalham em 512x448 dentro do scratch, com A = largura x altura:
+//   0 profundidade | A sombra e luz | 2A brilho (meia resolucao, 2 palavras) | 2A + A/2 brilho borrado | fim - A cor da cena
+// prm: 0 fbp, 1 fbw, 2 fpsm, 3 largura, 4 altura, 5 zbp, 6 zpsm, 7 passo, 8 brilho, 9 sombra, 10 luz (0 a 255)
+// A profundidade do PS2 e proporcional a 1/distancia: um plano no jogo e um plano na tela.
+
+fn fx_area() -> u32 { return prm(3u) * prm(4u); }
+fn fx_scene() -> u32 { return 1048576u * SCALE * SCALE - fx_area(); }
+fn fx_z(x: i32, y: i32) -> f32 {
+    let w = i32(prm(3u));
+    return bitcast<f32>(scratch[u32(clamp(y, 0, i32(prm(4u)) - 1) * w + clamp(x, 0, w - 1))]);
+}
+fn fx_color(x: u32, y: u32, k: u32) -> vec3<f32> {
+    let c = read_sample(prm(2u), prm(0u), prm(1u), x, y, k);
+    return vec3<f32>(f32(c & 0xFFu), f32((c >> 8u) & 0xFFu), f32((c >> 16u) & 0xFFu)) / 255.0;
+}
+fn fx_pack(c: vec3<f32>) -> u32 {
+    let v = vec3<u32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + 0.5);
+    return v.x | (v.y << 8u) | (v.z << 16u);
+}
+
+@compute @workgroup_size(8, 8)
+fn fx_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= prm(3u) || gid.y >= prm(4u)) {
+        return;
+    }
+    scratch[gid.y * prm(3u) + gid.x] = bitcast<u32>(f32(read_sample(prm(6u), prm(5u), prm(1u), gid.x, gid.y, 0u)));
+}
+
+@compute @workgroup_size(8, 8)
+fn fx_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= prm(3u) || gid.y >= prm(4u)) {
+        return;
+    }
+    let x = i32(gid.x);
+    let y = i32(gid.y);
+    let z = fx_z(x, y);
+    var dark = 0.0;
+    if (z > 3000.0 && prm(9u) != 0u) {  // o ceu fica de fora
+        let near = clamp(z / 200000.0, 0.0, 1.0);
+        let reach = clamp(near * 26.0, 5.0, 16.0);
+        // 16 giros, um para cada ponto de um bloco de 4x4: a media de fx_apply junta os 16 e nao sobra desenho
+        let turn = f32((gid.x & 3u) * 4u + (((gid.y & 3u) * 5u + (gid.x & 3u) * 2u) & 3u)) / 16.0;
+        for (var i = 0; i < 8; i = i + 1) {
+            let r = max((f32(i) + 0.4 + turn * 0.6) / 8.0 * reach, 1.5);
+            let a = f32(i) * 1.178097 + turn * 3.141593;
+            let o = vec2<i32>(round(vec2<f32>(cos(a), sin(a)) * r));
+            let across = length(vec2<f32>(o));
+            // desnivel dos dois lados, em pontos da tela. Numa superficie reta os dois se anulam; so canto de verdade soma
+            let one = (fx_z(x + o.x, y + o.y) - z) / z * 600.0 / across;
+            let two = (fx_z(x - o.x, y - o.y) - z) / z * 600.0 / across;
+            let fold = one + two;
+            // algo solto bem na frente (poste, lanterna, personagem) nao encosta na parede: sem sombra
+            let touch = 1.0 - smoothstep(1.2, 2.8, max(abs(one), abs(two)));
+            dark = dark + smoothstep(0.25, 1.6, fold) * touch * (1.0 - 0.5 * r / reach);
+        }
+        // quem esta perto e personagem: o desenho ja tem a propria sombra
+        dark = clamp(dark / 8.0 * 1.8 - 0.06, 0.0, 0.8) * smoothstep(3000.0, 12000.0, z) * (1.0 - smoothstep(55000.0, 100000.0, z));
+    }
+    scratch[fx_area() + gid.y * prm(3u) + gid.x] = bitcast<u32>(dark);
+}
+
+// luz que vem do alto, a esquerda: acende a beirada de quem tem algo distante atras. Na resolucao cheia, para a borda sair lisa
+fn fx_rim(gid: vec2<u32>, z: f32) -> f32 {
+    if (z < 40000.0) { return 0.0; }
+    let wide = clamp(z / 200000.0 * 3.2, 0.9, 2.6) * f32(SCALE);
+    var rim = 0.0;
+    for (var i = 1; i <= 6; i = i + 1) {
+        let o = vec2<i32>(round(vec2<f32>(-0.62, -0.78) * wide * f32(i) / 6.0));
+        let q = vec2<u32>(clamp(vec2<i32>(gid) + o, vec2<i32>(0), vec2<i32>(i32(prm(3u) * SCALE) - 1, i32(prm(4u) * SCALE) - 1)));
+        let behind = f32(read_sample(prm(6u), prm(5u), prm(1u), q.x / SCALE, q.y / SCALE, (q.y % SCALE) * SCALE + q.x % SCALE));
+        rim = rim + smoothstep(0.15, 0.40, (z - behind) / z) / 6.0;
+    }
+    return rim * smoothstep(40000.0, 110000.0, z);
+}
+
+fn fx_read2(base: u32, x: i32, y: i32) -> vec3<f32> {
+    let w = i32(prm(3u) / 2u);
+    let at = base + u32(clamp(y, 0, i32(prm(4u) / 2u) - 1) * w + clamp(x, 0, w - 1)) * 2u;
+    return vec3<f32>(unpack2x16float(scratch[at]), unpack2x16float(scratch[at + 1u]).x);
+}
+fn fx_write2(base: u32, x: u32, y: u32, c: vec3<f32>) {
+    let at = base + (y * (prm(3u) / 2u) + x) * 2u;
+    scratch[at] = pack2x16float(c.xy);
+    scratch[at + 1u] = pack2x16float(vec2<f32>(c.z, 0.0));
+}
+
+@compute @workgroup_size(8, 8)
+fn fx_bright(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= prm(3u) / 2u || gid.y >= prm(4u) / 2u) {
+        return;
+    }
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        let x = gid.x * 2u + (i & 1u);
+        let y = gid.y * 2u + (i >> 1u);
+        let now = fx_color(x, y, 0u);
+        let old = unpack4x8unorm(scratch[fx_scene() + y * prm(3u) + x]).xyz;
+        let more = max(now - old, vec3<f32>(0.0));  // luz que os golpes somaram
+        let top = max(now.x, max(now.y, now.z));
+        let low = min(now.x, min(now.y, now.z));
+        let vivid = (top - low) / max(top, 0.01);
+        // fumaca branca quase nao brilha; chakra, fogo e raio sim
+        sum = sum + now * smoothstep(0.10, 0.45, max(more.x, max(more.y, more.z))) * smoothstep(0.45, 0.95, top) * mix(0.22, 1.0, smoothstep(0.08, 0.45, vivid));
+    }
+    fx_write2(fx_area() * 2u, gid.x, gid.y, sum / 4.0);
+}
+
+@compute @workgroup_size(8, 8)
+fn fx_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= prm(3u) / 2u || gid.y >= prm(4u) / 2u) {
+        return;
+    }
+    var source = fx_area() * 2u;
+    var target_base = fx_area() * 2u + fx_area() / 2u;
+    var dir = vec2<i32>(1, 0);
+    if (prm(7u) == 1u) {
+        let t = source;
+        source = target_base;
+        target_base = t;
+        dir = vec2<i32>(0, 1);
+    }
+    var sum = vec3<f32>(0.0);
+    var total = 0.0;
+    for (var i = -15; i <= 15; i = i + 1) {
+        let d = f32(i * i);
+        let weight = exp(-d / 18.0) + 0.35 * exp(-d / 110.0);  // nucleo forte e um halo largo
+        sum = sum + fx_read2(source, i32(gid.x) + dir.x * i, i32(gid.y) + dir.y * i) * weight;
+        total = total + weight;
+    }
+    fx_write2(target_base, gid.x, gid.y, sum / total);
+}
+
+@compute @workgroup_size(8, 8)
+fn fx_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = prm(3u);
+    if (gid.x >= w * SCALE || gid.y >= prm(4u) * SCALE) {
+        return;
+    }
+    let x = gid.x / SCALE;
+    let y = gid.y / SCALE;
+    let k = (gid.y % SCALE) * SCALE + gid.x % SCALE;
+    let l = locate(prm(2u), prm(0u), prm(1u), x, y);
+    let raw = load_at(l, k);
+    var c = vec3<f32>(f32(raw & 0xFFu), f32((raw >> 8u) & 0xFFu), f32((raw >> 16u) & 0xFFu)) / 255.0;
+    if (prm(7u) == 0u) {  // momento 1
+        if ((prm(9u) | prm(10u)) != 0u) {
+            let z = f32(read_sample(prm(6u), prm(5u), prm(1u), x, y, k));
+            if (prm(9u) != 0u) {
+                // media exata de um bloco de 4x4, deslizando sem degraus entre os pontos da resolucao original
+                let at = (vec2<f32>(gid.xy) + 0.5) / f32(SCALE) - 1.0;
+                let o = floor(at);
+                let f = at - o;
+                var shade = 0.0;
+                var total = 0.0001;
+                for (var j = -1; j <= 3; j = j + 1) {
+                    for (var i = -1; i <= 3; i = i + 1) {
+                        let q = vec2<i32>(clamp(i32(o.x) + i, 0, i32(w) - 1), clamp(i32(o.y) + j, 0, i32(prm(4u)) - 1));
+                        var weight = 1.0 - smoothstep(0.02, 0.06, abs(fx_z(q.x, q.y) - z) / max(z, 1.0));  // sem passar para outra superficie
+                        if (i == -1) { weight = weight * (1.0 - f.x); }
+                        if (i == 3) { weight = weight * f.x; }
+                        if (j == -1) { weight = weight * (1.0 - f.y); }
+                        if (j == 3) { weight = weight * f.y; }
+                        shade = shade + bitcast<f32>(scratch[fx_area() + u32(q.y) * w + u32(q.x)]) * weight;
+                        total = total + weight;
+                    }
+                }
+                c = c * (1.0 - shade / total * f32(prm(9u)) / 255.0);
+            }
+            if (prm(10u) != 0u) {
+                let light = vec3<f32>(1.0, 0.93, 0.80) * (0.10 + 0.55 * c) * fx_rim(gid.xy, z) * f32(prm(10u)) / 255.0;
+                c = 1.0 - (1.0 - c) * (1.0 - light);  // nunca estoura
+            }
+            store(l, k, fx_pack(c) | (raw & 0xFF000000u));
+        }
+        if (k == 0u) {
+            scratch[fx_scene() + y * w + x] = fx_pack(c);
+        }
+        return;
+    }
+    let at = (vec2<f32>(gid.xy) + 0.5) / f32(SCALE * 2u) - 0.5;  // momento 2: soma o brilho, com bilinear
+    let o = floor(at);
+    let f = at - o;
+    let b = fx_area() * 2u;
+    let glow = mix(mix(fx_read2(b, i32(o.x), i32(o.y)), fx_read2(b, i32(o.x) + 1, i32(o.y)), f.x),
+                   mix(fx_read2(b, i32(o.x), i32(o.y) + 1), fx_read2(b, i32(o.x) + 1, i32(o.y) + 1), f.x), f.y) * f32(prm(8u)) / 255.0 * 1.6;
+    c = 1.0 - (1.0 - c) * (1.0 - clamp(glow, vec3<f32>(0.0), vec3<f32>(1.0)));  // "screen": nunca estoura
+    store(l, k, fx_pack(c) | (raw & 0xFF000000u));
 }

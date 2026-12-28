@@ -1,9 +1,11 @@
 #include "window.hpp"
+#include "pn_controle.hpp"
 #include "pn_menu.hpp"
 #include "pn_capitulo.hpp"
 #include "pn_heroes.hpp"
 #include "pn_dialogo.hpp"
 #include "pn_ritmo.hpp"
+#include "pn_desempenho.hpp"
 
 namespace pn_hd { void toggle_live(); bool live(); }  // [Projeto N] texturas HD (runtime/src/gs/pn_texhash.cpp)
 namespace ps2::gs { void pn_mark(); }  // [Projeto N] F9: marca no log (runtime/src/gs/gs.cpp)
@@ -234,7 +236,9 @@ void poll_port(int port) {
 bool g_quit = false;  // [Projeto N] janela fechada
 
 // [Projeto N] fim do programa: abre de novo se o jogador pediu para reiniciar
+pn_ritmo::Clock &game_clock();
 [[noreturn]] void leave(int code) {
+    game_clock().report();
     pn_heroes::shutdown();
     if (pn_menu::restart_wanted() && pn_menu::on_restart) pn_menu::on_restart();
     std::fflush(nullptr);
@@ -283,6 +287,7 @@ void poll() {
                     pad = nullptr;
                 }
     }
+    pn_controle::test_pad();
     pn_heroes::tick();
     poll_port(0);
     poll_port(1);
@@ -326,6 +331,8 @@ struct PaceTimer {
 
 std::atomic<bool> g_pace_restart{false};
 
+pn_ritmo::Clock &game_clock() { static pn_ritmo::Clock clock("UN5"); return clock; }
+
 void pace() {
     const PaceTimer timer;
     if (pn_menu::is_open()) {  // [Projeto N] o som esta pausado: nao espera a fila esvaziar
@@ -333,7 +340,7 @@ void pace() {
         g_pace_restart = true;
         return;
     }
-    static pn_ritmo::Clock clock("UN5");
+    pn_ritmo::Clock &clock = game_clock();
     const double hz = ps2::g_options.pal ? 50.0 : 60.0 / 1.001;
     const int speed = pn_menu::fast_speed();
     if (g_pace_restart.exchange(false)) clock.reset();
@@ -415,6 +422,10 @@ void show_speed() {
         std::snprintf(title + used, sizeof title - used, "  vu1 interpreted %.0f/s", static_cast<double>(interpreted - interpreted_start) / seconds);
     }
     SDL_SetWindowTitle(g_window, title);
+    if (!pn_menu::paused() && pn_menu::fast_speed() == 1) {
+        const auto busy = [&](double idle) { return std::clamp(100.0 - idle / (seconds * 10.0), 0.0, 100.0); };
+        pn_desempenho::second({static_cast<double>(frames) / seconds, std::clamp((gpu - gpu_start) / (seconds * 10.0), 0.0, 100.0), busy(emu - emu_start), busy(vu - vu_start), busy(gs - gs_start), resident_mb()});
+    }
     start = now;
     frames = 0;
     emu_start = emu;

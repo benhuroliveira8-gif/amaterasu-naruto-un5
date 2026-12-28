@@ -71,6 +71,7 @@ unsigned buttons_version();
 const std::string *with_buttons(const std::string &name, const std::string *base);
 // Existe pacote HD ou imagens em portugues? (define o tamanho do buffer na GPU)
 bool has_images();
+bool has_pack();  // so o pacote HD
 // Pede para carregar a versao HD em segundo plano: tw/th = tamanho da textura original em texels,
 // cap = fator maximo de aumento guardado na GPU (a imagem e reduzida se o pacote tiver mais).
 void request(const std::string &name, std::uint32_t tw, std::uint32_t th, std::uint32_t cap, std::uint64_t tex0, std::uint64_t texa);

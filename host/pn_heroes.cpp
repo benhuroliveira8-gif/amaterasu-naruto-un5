@@ -59,6 +59,7 @@ const char *const kIni = "save/heroes3.ini";
 void load_settings() {
     if (g_loaded) return;
     g_loaded = true;
+    g_set.portuguese = !english();  // primeira vez: conforme o idioma, como no UN5; depois vale a escolha guardada
     std::ifstream f(kIni);
     for (std::string l; std::getline(f, l);) {
         if (!l.empty() && l.back() == '\r') l.pop_back();
@@ -69,7 +70,9 @@ void load_settings() {
         if (k == "resolucao") g_set.scale = std::clamp(std::atoi(v.c_str()), 0, 8);
         if (k == "texturas") g_set.textures = std::clamp(std::atoi(v.c_str()), 0, 2);
         if (k == "pacote") g_set.pack = v;
-        if (k == "portugues") g_set.portuguese = v == "1";
+        // "portugues=1" da 1.2.0 era gravado sem o jogador escolher: so o 0 vale como escolha
+        if (k == "portugues" && v == "0") g_set.portuguese = false;
+        if (k == "textos_ptbr") g_set.portuguese = v == "1";
         if (k == "filtro") g_set.smooth = v == "1";
     }
 }
@@ -77,7 +80,7 @@ void save_settings() {
     std::error_code ec;
     fs::create_directories("save", ec);
     std::ofstream f(kIni, std::ios::binary);
-    f << "iso=" << g_set.iso << "\nresolucao=" << g_set.scale << "\nfiltro=" << (g_set.smooth ? 1 : 0) << "\nportugues=" << (g_set.portuguese ? 1 : 0) << "\ntexturas=" << g_set.textures << "\npacote=" << g_set.pack << "\n";
+    f << "iso=" << g_set.iso << "\nresolucao=" << g_set.scale << "\nfiltro=" << (g_set.smooth ? 1 : 0) << "\ntextos_ptbr=" << (g_set.portuguese ? 1 : 0) << "\ntexturas=" << g_set.textures << "\npacote=" << g_set.pack << "\n";
 }
 
 // ---------------- biblioteca ----------------

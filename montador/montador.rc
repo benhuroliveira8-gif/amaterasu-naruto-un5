@@ -1,2 +1,5 @@
 1 ICON "../host/res/un5.ico"
 1 24 "../host/res/amaterasu.manifest"
+101 10 "fontes/titulo.ttf"
+102 10 "fontes/texto.ttf"
+103 10 "fontes/forte.ttf"

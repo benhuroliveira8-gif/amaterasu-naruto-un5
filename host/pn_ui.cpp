@@ -17,6 +17,14 @@ ImVec4 rgb(ImU32 c, float a = -1.0f) { ImVec4 v = ImGui::ColorConvertU32ToFloat4
 ImU32 fade(ImU32 c, float a) { return ImGui::GetColorU32(rgb(c, rgb(c).w * a)); }
 }  // namespace
 
+void focus_last() {  // SetKeyboardFocusHere nao tira o destaque de dentro de um cartao
+    ImGuiContext &g = *ImGui::GetCurrentContext();
+    ImGui::SetFocusID(g.LastItemData.ID, g.CurrentWindow);
+    ImGui::SetNavCursorVisible(true);
+}
+unsigned focused() { return ImGui::GetCurrentContext()->NavId; }
+void plain_navigation() { ImGui::GetCurrentContext()->ConfigNavWindowingWithGamepad = false; }
+
 void icon(ImDrawList *d, Icon i, ImVec2 c, float r, ImU32 col) {
     const float t = std::max(1.0f, r * 0.17f);
     const auto p = [&](float x, float y) { return ImVec2(c.x + x * r, c.y + y * r); };
@@ -71,6 +79,13 @@ void icon(ImDrawList *d, Icon i, ImVec2 c, float r, ImU32 col) {
         d->AddCircleFilled(p(0.0f, -0.42f), r * 0.13f, col);
         d->AddLine(p(0.0f, -0.08f), p(0.0f, 0.5f), col, t * 1.2f);
         break;
+    case Icon::gauge: {
+        d->PathArcTo(p(0.0f, 0.25f), r * 0.95f, 3.14159f * 0.92f, 3.14159f * 2.08f, 24);
+        d->PathStroke(col, 0, t);
+        d->AddLine(p(0.0f, 0.25f), p(0.5f, -0.3f), col, t * 1.2f);
+        d->AddCircleFilled(p(0.0f, 0.25f), r * 0.17f, col);
+        break;
+    }
     case Icon::play: d->AddTriangleFilled(p(-0.55f, -0.8f), p(0.85f, 0.0f), p(-0.55f, 0.8f), col); break;
     case Icon::folder: {
         const ImVec2 f[] = {p(-0.95f, 0.75f), p(-0.95f, -0.7f), p(-0.3f, -0.7f), p(-0.05f, -0.4f), p(0.95f, -0.4f), p(0.95f, 0.75f)};
@@ -78,6 +93,20 @@ void icon(ImDrawList *d, Icon i, ImVec2 c, float r, ImU32 col) {
         break;
     }
     }
+}
+
+const Theme kThemes[] = {{"Fogo", "Fire", IM_COL32(255, 138, 38, 255), IM_COL32(214, 100, 18, 255), IM_COL32(255, 158, 69, 255)},
+                         {"Água", "Water", IM_COL32(74, 168, 255, 255), IM_COL32(34, 122, 208, 255), IM_COL32(118, 190, 255, 255)},
+                         {"Vento", "Wind", IM_COL32(92, 211, 142, 255), IM_COL32(46, 160, 98, 255), IM_COL32(134, 227, 172, 255)},
+                         {"Raio", "Lightning", IM_COL32(250, 208, 66, 255), IM_COL32(206, 160, 24, 255), IM_COL32(255, 222, 112, 255)},
+                         {"Noite", "Night", IM_COL32(176, 138, 255, 255), IM_COL32(128, 90, 214, 255), IM_COL32(197, 168, 255, 255)},
+                         {"Lua", "Moon", IM_COL32(214, 220, 234, 255), IM_COL32(150, 160, 182, 255), IM_COL32(236, 240, 248, 255)}};
+
+void set_theme(int i) {
+    const Theme &t = kThemes[std::clamp(i, 0, kThemeCount - 1)];
+    kAccent = t.accent, kAccentDim = t.dim, kAccentHot = t.hot;
+    base_style();
+    apply_style(scale);
 }
 
 void base_style() {
@@ -104,7 +133,7 @@ void base_style() {
     c[ImGuiCol_FrameBgActive] = ImVec4(0.25f, 0.27f, 0.35f, 1.0f);
     c[ImGuiCol_CheckMark] = rgb(kAccent);
     c[ImGuiCol_SliderGrab] = rgb(kAccent);
-    c[ImGuiCol_SliderGrabActive] = ImVec4(1.0f, 0.66f, 0.32f, 1.0f);
+    c[ImGuiCol_SliderGrabActive] = rgb(kAccentHot);
     c[ImGuiCol_Button] = ImVec4(0.18f, 0.20f, 0.26f, 1.0f);
     c[ImGuiCol_ButtonHovered] = ImVec4(0.25f, 0.28f, 0.37f, 1.0f);
     c[ImGuiCol_ButtonActive] = rgb(kAccentDim);
@@ -169,7 +198,7 @@ void chip(const char *s, ImU32 color) {
 bool button(const char *label, Kind kind, ImVec2 size) {
     if (kind == Kind::primary) {
         ImGui::PushStyleColor(ImGuiCol_Button, rgb(kAccent));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 0.62f, 0.27f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgb(kAccentHot));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, rgb(kAccentDim));
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.09f, 0.06f, 0.03f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(1, 1, 1, 1));

@@ -25,6 +25,8 @@ char *pn_inflate(const char *data, int size, int *out) { return stbi_zlib_decode
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -66,6 +68,48 @@ std::unordered_map<std::uint64_t, Cached> g_cache;  // chave: hash de TEX0 (bits
 std::unordered_set<std::string> g_seen_names;
 std::uint64_t g_found = 0, g_missing = 0, g_ct32_logged = 0;
 
+// Nome do arquivo do pacote no formato que o jogo calcula: textura[-paleta][-r<L>x<A>]-bits, em minusculas.
+// O que vier depois dos bits e ignorado (".png.png", "_upscaled", " (1)"...); niveis menores ("-mip1") nao servem.
+// Vazio = nao e um nome de textura. "exact" = o nome ja era igual.
+std::string pack_name(const std::string &stem, bool &exact) {
+    const auto hex = [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); };
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    std::string out;
+    std::size_t i = 0;
+    exact = false;
+    for (int part = 0; part < 4; ++part) {
+        if (part && i < stem.size() && stem[i] == 'r') {  // regiao
+            std::size_t e = i + 1;
+            while (e < stem.size() && digit(stem[e])) ++e;
+            if (e == i + 1 || e >= stem.size() || stem[e] != 'x') return {};
+            const std::size_t h = ++e;
+            while (e < stem.size() && digit(stem[e])) ++e;
+            if (e == h || e >= stem.size() || stem[e] != '-') return {};
+            out += stem.substr(i, e - i) + '-';
+            i = e + 1;
+            continue;
+        }
+        std::size_t e = i;
+        while (e < stem.size() && hex(stem[e])) ++e;
+        const std::size_t n = e - i;
+        if (!n || n > 16) return {};
+        // os bits: 8 digitos, depois da textura, e sem outro pedaco de nome em seguida
+        const bool more = e + 1 < stem.size() && stem[e] == '-' && (hex(stem[e + 1]) || stem[e + 1] == 'r');
+        if (part && n == 8 && !more) {
+            if (stem.compare(e, 4, "-mip") == 0) return {};
+            out += stem.substr(i, n);
+            exact = out == stem;
+            return out;
+        }
+        if (e >= stem.size() || stem[e] != '-') return {};
+        std::size_t z = i;
+        while (z + 1 < e && stem[z] == '0') ++z;  // o jogo escreve sem zeros a esquerda
+        out += stem.substr(z, e - z) + '-';
+        i = e + 1;
+    }
+    return {};
+}
+
 void init() {
     if (g_init) return;
     g_init = true;
@@ -90,6 +134,7 @@ void init() {
     const char *dir = std::getenv("PN_TEX_HD");
     if (!dir || !*dir) return;
     g_on = true;
+    std::size_t ignored = 0, adjusted = 0;
     for (auto it = std::filesystem::recursive_directory_iterator(dir, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
         if (!it->is_regular_file(ec)) continue;
         std::string ext = it->path().extension().string();
@@ -97,9 +142,18 @@ void init() {
         if (ext != ".png" && ext != ".dds") continue;
         std::string stem = it->path().stem().string();
         for (char &c : stem) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        g_pack.emplace(stem, it->path().string());
-        g_by_tex[stem.substr(0, stem.find('-'))].push_back(stem);
+        bool exact = false;
+        const std::string name = pack_name(stem, exact);
+        if (name.empty()) {
+            if (++ignored <= 3) std::fprintf(stderr, "[pn-hd] nome fora do formato: %s\n", it->path().filename().string().c_str());
+            continue;
+        }
+        if (!exact && ++adjusted <= 3) std::fprintf(stderr, "[pn-hd] nome ajustado: %s -> %s\n", it->path().filename().string().c_str(), name.c_str());
+        if (exact) g_pack[name] = it->path().string();  // o nome certo vence o ajustado
+        else if (!g_pack.emplace(name, it->path().string()).second) continue;
+        g_by_tex[name.substr(0, name.find('-'))].push_back(name);
     }
+    if (ignored || adjusted) std::fprintf(stderr, "[pn-hd] nomes ajustados: %zu, fora do formato: %zu\n", adjusted, ignored);
     std::size_t with_region = 0;
     for (const auto &kv : g_pack)
         if (kv.first.find("-r") != std::string::npos) ++with_region;
@@ -345,13 +399,158 @@ void enlarge(const Request &r, Loaded &out) {
         }
 }
 
+// ---- cache das texturas ja reduzidas (pasta cache_hd): abrir o PNG grande do pacote custa ~100 ms; isto, ~5
+// Formato QOI (qoiformat.org, dominio publico; implementacao propria): sem perda e rapido. Pode ser apagada a qualquer hora.
+const char *const kCacheDir = "cache_hd";
+constexpr std::uint64_t kCacheMost = 2ull << 30;
+struct CacheHead { char magic[8]; std::uint32_t w, h, tw, th, cap, spare; std::uint64_t size, time; };
+std::atomic<std::uint64_t> g_cache_bytes{~0ull};
+
+bool cache_on() {
+    static const bool on = [] {
+        if (std::getenv("PN_SEM_CACHE")) return false;
+        std::error_code ec;
+        std::filesystem::create_directories(kCacheDir, ec);
+        if (ec) return false;
+        std::uint64_t sum = 0;
+        for (std::filesystem::directory_iterator it(kCacheDir, ec), end; !ec && it != end; it.increment(ec)) sum += it->file_size(ec);
+        g_cache_bytes = sum;
+        return true;
+    }();
+    return on;
+}
+CacheHead cache_head(const Request &r) {
+    CacheHead h{{'P', 'N', 'H', 'D', '1', 0, 0, 0}, 0, 0, r.tw, r.th, r.cap, 0, 0, 0};
+    std::error_code ec;
+    h.size = std::filesystem::file_size(r.path, ec);
+    h.time = static_cast<std::uint64_t>(std::filesystem::last_write_time(r.path, ec).time_since_epoch().count());
+    return h;
+}
+std::string cache_file(const Request &r) {
+    const std::string stem = std::filesystem::path(r.path).stem().string();
+    char tail[48];
+    std::snprintf(tail, sizeof tail, "_%016llx_%u.pnh", static_cast<unsigned long long>(XXH3_64bits(r.path.data(), r.path.size())), r.cap);
+    return std::string(kCacheDir) + "/" + stem.substr(0, 60) + tail;
+}
+
+void pack(const std::vector<std::uint32_t> &px, std::string &o) {
+    std::uint32_t seen[64] = {}, prev = 0xFF000000u;
+    int run = 0;
+    const auto put = [&](std::uint32_t v) { o += static_cast<char>(v); };
+    for (std::size_t i = 0; i < px.size(); ++i) {
+        const std::uint32_t c = px[i];
+        if (c == prev) {
+            if (++run == 62) put(0xC0u | 61u), run = 0;
+            continue;
+        }
+        if (run) put(0xC0u | static_cast<std::uint32_t>(run - 1)), run = 0;
+        const std::uint32_t r = c & 255u, g = (c >> 8) & 255u, b = (c >> 16) & 255u, a = c >> 24, at = (r * 3 + g * 5 + b * 7 + a * 11) & 63u;
+        if (seen[at] == c) put(at);
+        else {
+            seen[at] = c;
+            if (a != prev >> 24) put(0xFFu), put(r), put(g), put(b), put(a);
+            else {
+                const int dr = static_cast<std::int8_t>(r - prev), dg = static_cast<std::int8_t>(g - (prev >> 8)), db = static_cast<std::int8_t>(b - (prev >> 16));
+                const int x = static_cast<std::int8_t>(dr - dg), y = static_cast<std::int8_t>(db - dg);
+                if (dr >= -2 && dr <= 1 && dg >= -2 && dg <= 1 && db >= -2 && db <= 1) put(0x40u | static_cast<std::uint32_t>(((dr + 2) << 4) | ((dg + 2) << 2) | (db + 2)));
+                else if (dg >= -32 && dg <= 31 && x >= -8 && x <= 7 && y >= -8 && y <= 7) put(0x80u | static_cast<std::uint32_t>(dg + 32)), put(static_cast<std::uint32_t>(((x + 8) << 4) | (y + 8)));
+                else put(0xFEu), put(r), put(g), put(b);
+            }
+        }
+        prev = c;
+    }
+    if (run) put(0xC0u | static_cast<std::uint32_t>(run - 1));
+}
+bool unpack(const unsigned char *d, std::size_t size, std::vector<std::uint32_t> &px) {
+    std::uint32_t seen[64] = {}, prev = 0xFF000000u;
+    std::size_t at = 0, i = 0;
+    while (i < px.size()) {
+        if (at >= size) return false;
+        const std::uint32_t op = d[at++];
+        if (op >= 0xFEu) {
+            const std::size_t n = op == 0xFFu ? 4 : 3;
+            if (at + n > size) return false;
+            prev = d[at] | (static_cast<std::uint32_t>(d[at + 1]) << 8) | (static_cast<std::uint32_t>(d[at + 2]) << 16) | (n == 4 ? static_cast<std::uint32_t>(d[at + 3]) << 24 : prev & 0xFF000000u);
+            at += n;
+        } else if (op < 0x40u) prev = seen[op];
+        else if (op < 0x80u) {
+            const std::uint32_t r = (prev + ((op >> 4) & 3u) - 2u) & 255u, g = ((prev >> 8) + ((op >> 2) & 3u) - 2u) & 255u, b = ((prev >> 16) + (op & 3u) - 2u) & 255u;
+            prev = r | (g << 8) | (b << 16) | (prev & 0xFF000000u);
+        } else if (op < 0xC0u) {
+            if (at >= size) return false;
+            const std::uint32_t v = d[at++], dg = (op & 63u) - 32u;
+            const std::uint32_t r = (prev + dg + (v >> 4) - 8u) & 255u, g = ((prev >> 8) + dg) & 255u, b = ((prev >> 16) + dg + (v & 15u) - 8u) & 255u;
+            prev = r | (g << 8) | (b << 16) | (prev & 0xFF000000u);
+        } else {
+            const std::size_t n = (op & 63u) + 1;
+            if (i + n > px.size()) return false;
+            for (std::size_t k = 0; k < n; ++k) px[i++] = prev;
+            continue;
+        }
+        seen[((prev & 255u) * 3 + ((prev >> 8) & 255u) * 5 + ((prev >> 16) & 255u) * 7 + (prev >> 24) * 11) & 63u] = prev;
+        px[i++] = prev;
+    }
+    return at == size;
+}
+
+bool cache_read(const Request &r, Loaded &out) {
+    std::ifstream in(cache_file(r), std::ios::binary);
+    if (!in) return false;
+    const std::string d(std::istreambuf_iterator<char>(in), {});
+    CacheHead h{}, want = cache_head(r);
+    if (d.size() < sizeof h) return false;
+    std::memcpy(&h, d.data(), sizeof h);
+    want.w = h.w, want.h = h.h;
+    if (std::memcmp(&h, &want, sizeof h) != 0 || !h.w || !h.h || h.w > r.tw * r.cap || h.h > r.th * r.cap) return false;  // o pacote mudou
+    out.rgba.resize(static_cast<std::size_t>(h.w) * h.h);
+    if (!unpack(reinterpret_cast<const unsigned char *>(d.data()) + sizeof h, d.size() - sizeof h, out.rgba)) { out.rgba.clear(); return false; }
+    out.w = h.w, out.h = h.h;
+    return true;
+}
+void cache_write(const Request &r, const Loaded &l) {
+    if (g_cache_bytes.load() > kCacheMost) return;
+    CacheHead h = cache_head(r);
+    h.w = l.w, h.h = l.h;
+    std::string d(reinterpret_cast<const char *>(&h), sizeof h);
+    pack(l.rgba, d);
+    const std::string file = cache_file(r), part = file + ".parcial";
+    std::error_code ec;
+    {
+        std::ofstream o(part, std::ios::binary);
+        o.write(d.data(), static_cast<std::streamsize>(d.size()));
+        o.close();
+        if (!o) { std::filesystem::remove(part, ec); g_cache_bytes = kCacheMost + 1; return; }  // disco cheio: para de guardar
+    }
+    std::filesystem::rename(part, file, ec);
+    g_cache_bytes += d.size();
+}
+
+Loaded decode_png(const Request &r);
+std::atomic<std::uint64_t> g_opened{0}, g_from_cache{0}, g_open_us{0};
 Loaded decode(const Request &r) {
+    const auto start = std::chrono::steady_clock::now();
     Loaded out;
     out.name = r.name;
     if (r.path.empty()) {
         enlarge(r, out);
         return out;
     }
+    if (cache_on() && cache_read(r, out)) ++g_from_cache;
+    else {
+        out = decode_png(r);
+        if (cache_on() && out.w && std::chrono::steady_clock::now() - start > std::chrono::milliseconds(4)) cache_write(r, out);
+    }
+    ++g_opened;
+    g_open_us += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+    if (g_opened % 100 == 0)
+        std::fprintf(stderr, "[pn-hd] %llu texturas HD abertas (%llu ja prontas), %.1f ms cada\n", static_cast<unsigned long long>(g_opened.load()), static_cast<unsigned long long>(g_from_cache.load()),
+                     static_cast<double>(g_open_us.load()) / 1000.0 / static_cast<double>(g_opened.load()));
+    return out;
+}
+
+Loaded decode_png(const Request &r) {
+    Loaded out;
+    out.name = r.name;
     int w = 0, h = 0, n = 0;
     unsigned char *px = stbi_load(r.path.c_str(), &w, &h, &n, 4);
     if (!px) {
@@ -510,7 +709,11 @@ const std::string *cached_name(std::uint64_t tex0, std::uint64_t texa, std::uint
                 ++g_missing, ++g_missing_psm[psm];
                 const std::string first = c.name.substr(0, c.name.find('-'));
                 const auto tex_it = g_by_tex.find(first);
-                if (tex_it != g_by_tex.end()) ++g_tex_only[psm];
+                if (tex_it != g_by_tex.end()) {
+                    ++g_tex_only[psm];
+                    static int shown = 0;  // para o relato do jogador dizer o que nao bateu
+                    if (++shown <= 5) std::fprintf(stderr, "[pn-hd] mesma imagem, outro nome: jogo %s | pacote %s (%zu)\n", c.name.c_str(), tex_it->second.front().c_str(), tex_it->second.size());
+                }
                 if (g_missing_file && (psm != PSMCT32 || (c.changes <= 1 && ++g_ct32_logged <= 400)) && g_missing < 20000) {
                     std::fprintf(g_missing_file, "%s\ttbp %04x tbw %u psm %02x tw %u th %u cbp %04x cpsm %u csm %u csa %u cld %u clamp %llx\t%s\n",
                                  c.name.c_str(), static_cast<unsigned>(tex0 & 0x3FFFu), static_cast<unsigned>((tex0 >> 14) & 0x3F), psm,
@@ -521,7 +724,7 @@ const std::string *cached_name(std::uint64_t tex0, std::uint64_t texa, std::uint
                 }
             }
             if (((g_found + g_missing) & 127u) == 0)
-                std::fprintf(stderr, "[pn-hd] tempo: hash %.0f ms, espelho %.0f ms (total) | pulados %llu | hashes %llu, leituras da GPU %llu (%llu KB) | unicas: %llu com HD, %llu sem | T8 %llu/%llu T4 %llu/%llu CT32 %llu/%llu | so paleta errada: T8 %llu T4 %llu\n",
+                std::fprintf(stderr, "[pn-hd] tempo: hash %.0f ms, espelho %.0f ms (total) | pulados %llu | hashes %llu, leituras da GPU %llu (%llu KB) | unicas: %llu com HD, %llu sem | T8 %llu/%llu T4 %llu/%llu CT32 %llu/%llu | mesma imagem, outro nome: T8 %llu T4 %llu\n",
                              static_cast<double>(g_hash_ns) / 1e6, static_cast<double>(g_mirror_ns) / 1e6, static_cast<unsigned long long>(g_skipped),
                              static_cast<unsigned long long>(g_rehash), static_cast<unsigned long long>(g_downloads), static_cast<unsigned long long>(g_download_bytes >> 10),
                              static_cast<unsigned long long>(g_found), static_cast<unsigned long long>(g_missing),
@@ -564,6 +767,10 @@ void set_buttons(const std::string &map) {
 }
 unsigned buttons_version() { return g_buttons_version.load(std::memory_order_relaxed); }
 
+bool has_pack() {
+    init();
+    return !g_pack.empty();
+}
 bool has_images() {
     init();
     return !g_pack.empty() || !g_words.empty();

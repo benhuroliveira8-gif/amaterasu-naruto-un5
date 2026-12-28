@@ -45,6 +45,15 @@ struct Config {
     bool backup = true;     // copia automatica do memory card
     bool fine_downscale = true;  // reduz a imagem interna usando todos os pontos
     bool show_fps = false;
+    bool aniso = true;      // chao e paredes nitidos de longe
+    int glow = 0, corner = 0, rim = 0;   // brilho dos golpes, sombra nos cantos, luz de contorno (0 a 100; 0 = desligado)
+    int brightness = 0, contrast = 0, saturation = 0, warmth = 0;  // -50 a 50; 0 = como no jogo
+    bool video_sharp = true;     // videos do disco mais nitidos
+    bool auto_tune = false;      // baixar os efeitos sozinho quando o jogo pesar
+    int theme = 0;
+    bool discord = false;
+    bool news = true;            // avisar quando sair versao nova
+    bool ending_seen = false;    // o convite para o Heroes 3 no fim da historia ja apareceu
     // Tela
     int display_mode = 1;   // 0 = janela, 1 = tela cheia (sem bordas), 2 = tela cheia exclusiva
     int monitor = 0;

@@ -79,7 +79,7 @@ std::filesystem::path learn_in_game_folder() {
 // [Projeto N] "Reiniciar o jogo agora": abre o proprio exe de novo, sem argumentos (usa o config.ini)
 static void restart_self() {
     // variaveis que esta sessao definiu nao podem passar para a proxima
-    for (const char *name : {"PS2_SCALE", "PN_TEX_HD"}) _putenv_s(name, "");
+    for (const char *name : {"PS2_SCALE", "PN_TEX_HD", "PN_AUTO"}) _putenv_s(name, "");
     _putenv_s("AMATERASU_JOGAR", "1");  // ja passou pela tela inicial
     std::fflush(stderr);
     std::fclose(stderr);  // solta o log
@@ -95,7 +95,7 @@ static void restart_self() {
 }
 #else
 static void restart_self() {
-    for (const char *name : {"PS2_SCALE", "PN_TEX_HD"}) unsetenv(name);
+    for (const char *name : {"PS2_SCALE", "PN_TEX_HD", "PN_AUTO"}) unsetenv(name);
     setenv("AMATERASU_JOGAR", "1", 1);
     char *const none[] = {const_cast<char *>("un5"), nullptr};
     execv("/proc/self/exe", none);
@@ -170,6 +170,18 @@ int main(int argc, char **argv) {
     pn_menu::on_restart = restart_self;
 #endif
     std::string load_path;
+    bool resuming = false;
+#ifdef PS2_WINDOW
+    if (const char *resume = std::getenv("AMATERASU_CONTINUAR"); resume && *resume) {  // "Reiniciar": volta para o mesmo lugar
+        std::error_code ec;
+        if (direct && std::filesystem::exists(resume, ec)) load_path = resume, resuming = true;
+#ifdef _WIN32
+        _putenv_s("AMATERASU_CONTINUAR", "");
+#else
+        unsetenv("AMATERASU_CONTINUAR");
+#endif
+    }
+#endif
     std::uint64_t run_frames = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -232,8 +244,9 @@ int main(int argc, char **argv) {
             return 1;
         }
         ps2::boot(entry, args);
-        if (!load_path.empty()) {
-            if (!ps2::load_state(load_path)) return 1;
+        const bool loaded = !load_path.empty() && ps2::load_state(load_path);
+        if (!load_path.empty() && !loaded && !resuming) return 1;  // ao reiniciar, um ponto ruim so faz comecar do inicio
+        if (loaded) {
             if (const char *k = std::getenv("PN_CARTAO"); k && *k) ps2::reload_memory_card();  // teste: usa o cartao da linha de comando, nao o do ponto salvo
             // frames given along with a snapshot count on from the frame it was taken at
             const std::uint64_t from = ps2::frame_count();

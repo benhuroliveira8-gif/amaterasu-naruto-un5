@@ -25,17 +25,23 @@ o jogo pergunta onde está.
 COMO ATUALIZAR PARA UMA VERSÃO NOVA
   1. Feche o jogo e extraia o pacote novo por cima da pasta antiga.
   2. Abra o Amaterasu.exe e clique em "Montar o jogo".
+  Só as partes que mudaram são refeitas (as prontas ficam em "motor\prontos").
   O save e as configurações não são apagados. Se quiser garantir, copie antes
   a pasta "save" para outro lugar.
 
 CONTROLES
-  F1 abre o menu de configurações: gráficos, tela, áudio e botões.
+  F1 abre o menu de configurações: gráficos, desempenho, tela, áudio e botões.
   F11 alterna a tela cheia. F4 liga e desliga as texturas HD.
   F5 salva em qualquer ponto e F8 volta para ele. Segurar Tab avança rápido.
   A cada save do jogo, uma cópia vai para "save\copias" (menu F1, Salvar).
   Teclado: setas movem, Z = Cruz, X = Bola, A = Quadrado, S = Triângulo,
   Q/W = L1/R1, 1/2 = L2/R2, Enter = Start, Backspace = Select.
   Controles de PlayStation e Xbox funcionam. Tudo pode ser trocado no menu.
+  No controle, L3 + R3 juntos abrem o menu F1. Lá dentro: analógico ou
+  direcional andam, X (A) escolhe, Bola (B) volta, L1/R1 trocam de página,
+  L2/R2 e o analógico direito rolam, Quadrado (X) compara, Triângulo (Y) vai
+  ao início, Start volta ao jogo, L3 liga as texturas HD, R3 mostra os quadros
+  e Select tira uma foto.
 
 JOGO EM PORTUGUÊS
   Escolha ESPANHOL como idioma do jogo: a tradução entra no lugar dele.
@@ -58,8 +64,16 @@ TEXTURAS HD (opcional): pacote do yamijpg
   1. Baixe e extraia o pacote.
   2. Escolha a pasta dele na janela do Amaterasu, em "Texturas HD".
   Se já montou o jogo, use o menu F1, Gráficos, Texturas HD, "Escolher pasta...".
+  As texturas abertas ficam prontas na pasta "cache_hd" (até 2 GB). Pode apagar.
+
+JOGO LENTO
+  O jogo escolhe a qualidade sozinho na primeira vez. Para mudar: menu F1,
+  Gráficos, "Leve", "Equilibrado" ou "Máximo". A página Desempenho mostra o que
+  está pesando.
 
 SE ALGO DER ERRADO
+  - O jeito mais fácil: menu F1, Desempenho, "Relatar um problema". Ele cria um
+    .zip na pasta "relatos", sem nada do jogo, pronto para enviar.
   - O Windows pode avisar que o programa é desconhecido, porque ele não tem
     assinatura digital paga. O código-fonte está aberto na página do projeto.
   - Se a montagem falhar, a causa fica em logs\montagem.log.

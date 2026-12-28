@@ -1,5 +1,36 @@
 # Novidades
 
+## 1.3.0-beta
+Desempenho:
+- **Ajuste automático**: na primeira vez, o jogo escolhe a qualidade pela placa de vídeo. Se o PC não der conta, ele avisa e baixa a qualidade (F1 > Gráficos)
+- **Leve, Equilibrado e Máximo**: qualidade em um clique
+- **Página Desempenho** no F1: quadros por segundo, atrasos e o que está pesando, em palavras simples
+- **Relatar um problema**: junta o log e as configurações em um .zip, sem o seu nome de usuário e sem nada do jogo
+- Texturas HD usam menos memória de vídeo e abrem bem mais rápido a partir da segunda vez (pasta cache_hd, até 2 GB)
+- O log grava a velocidade desde os primeiros 15 segundos
+
+Visual (tudo opcional, em F1 > Gráficos):
+- Sombra suave nos cantos
+- Brilho em chakra, fogo e Rasengan
+- Luz no contorno dos personagens (experimental)
+- Chão e paredes mais nítidos à distância
+- Vídeos mais nítidos
+- Cores e contraste ajustáveis
+- **Antes e depois**: compara cada opção na mesma cena, lado a lado
+
+Montador e menu:
+- **Montador novo**, com cara de jogo: fundo animado, progresso no eclipse, dicas durante a espera, português ou inglês. Funciona também com o controle
+- **Controle completo no F1**: analógico e direcional andam pelas opções, e todos os botões têm função. L3 + R3 juntos abrem o menu em qualquer controle
+- Seis temas de cor no F1
+- Aviso quando sai uma versão nova. Dá para desligar
+- No fim da história, um convite para continuar no Heroes 3
+- As próximas atualizações só refazem as partes do jogo que mudaram. A primeira montagem desta versão ainda é completa
+
+Corrigido:
+- Heroes 3: os textos em português agora seguem o idioma do menu. Em Windows em inglês o jogo abre em inglês, e dá para mudar em F1 > Expansão Heroes 3
+- Texturas HD do UN5: arquivos com algo a mais no fim do nome (como ".png.png") agora são reconhecidos
+- Quando um pacote HD não bate com o jogo, o log mostra o motivo
+
 ## 1.2.0-beta
 Expansão da história:
 - **Ultimate Ninja Heroes 3 dentro do projeto**: a história continua com o seu próprio jogo de PSP (ULES-01407), aberto pelo F1 e sem sair da janela

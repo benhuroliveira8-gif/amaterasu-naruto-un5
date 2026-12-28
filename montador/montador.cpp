@@ -17,7 +17,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -51,6 +53,7 @@ struct Scene { const char *path; std::uint32_t crc; };
 constexpr Scene kScenes[] = {{"PRG/ADV.BIN", 0x7AA46D27}, {"PRG/BTL.BIN", 0xF68554B6}, {"PRG/ETC.BIN", 0x8368B262}};
 const fs::path kWork = "montagem_temp";
 const fs::path kLog = "logs/montagem.log";
+const fs::path kReady = "motor/prontos";               // pecas compiladas do jogo, para a proxima versao nao refazer tudo
 const fs::path kBuilt = "motor/un5_versao.txt";  // escrito so quando a montagem termina
 
 // O clang de dentro do zig, chamado direto (sem o cache dele). As definicoes sao as mesmas com que o zig
@@ -244,17 +247,103 @@ unsigned worker_count(unsigned asked) {
     return std::clamp(std::min(cores, by_memory), 1u, 32u);
 }
 
-void compile_all(unsigned asked) {
+Bytes read_bytes(const fs::path &path) {
+    std::ifstream in(path, std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(in), {});
+}
+
+// Uma peca pronta vale se o codigo dela, os cabecalhos que ele usa, as opcoes e o compilador sao os mesmos.
+class Ready {
+public:
+    explicit Ready(const std::vector<fs::path> &sources) {
+        std::string common = kCompiler;
+        std::error_code ec;
+        common += std::to_string(fs::file_size("compilador/zig.exe", ec));
+        std::vector<fs::path> queue(sources.begin(), sources.end());
+        std::vector<std::string> seen;
+        std::vector<fs::path> headers;
+        for (std::size_t i = 0; i < queue.size(); ++i) {
+            const Bytes data = read_bytes(queue[i]);
+            if (i < sources.size()) texts_[queue[i].stem().string()] = data;
+            else headers.push_back(queue[i]);
+            std::stringstream text(std::string(data.begin(), data.end()));
+            int lines = 0;
+            for (std::string line; std::getline(text, line);) {
+                if (i < sources.size() && ++lines > 60) break;  // no codigo gerado os #include ficam no comeco
+                const std::size_t mark = line.find("#include \"");
+                if (mark == std::string::npos) continue;
+                const std::string name = line.substr(mark + 10, line.find('"', mark + 10) - mark - 10);
+                for (const fs::path &base : {fs::path("motor/include"), kWork / "gerado", queue[i].parent_path()}) {
+                    const fs::path found = (base / name).lexically_normal();
+                    if (!fs::exists(found, ec)) continue;
+                    if (std::find(seen.begin(), seen.end(), found.generic_string()) == seen.end()) {
+                        seen.push_back(found.generic_string());
+                        queue.push_back(found);
+                    }
+                    break;
+                }
+            }
+        }
+        std::sort(headers.begin(), headers.end());
+        for (const fs::path &h : headers) {
+            const Bytes data = read_bytes(h);
+            common += h.filename().string() + sha256(data);
+        }
+        for (auto &[stem, data] : texts_) {
+            data.insert(data.end(), common.begin(), common.end());
+            key_[stem] = sha256(data);
+        }
+        texts_.clear();
+        std::ifstream list(kReady / "lista.txt");
+        for (std::string stem, key; list >> stem >> key;)
+            if (const auto it = key_.find(stem); it != key_.end() && it->second == key && fs::exists(kReady / (stem + ".o"), ec)) have_.insert(stem);
+    }
+    bool have(const std::string &stem) const { return have_.count(stem) != 0; }
+    fs::path object(const std::string &stem) const { return (have(stem) ? kReady : kWork / "obj") / (stem + ".o"); }
+
+    // depois que o jogo foi montado: guarda as pecas novas e tira as que nao servem mais
+    void keep() const {
+        std::error_code ec;
+        fs::create_directories(kReady, ec);
+        fs::remove(kReady / "lista.txt", ec);
+        std::string list;
+        for (const auto &[stem, key] : key_) {
+            const fs::path to = kReady / (stem + ".o");
+            if (!have(stem)) {
+                fs::remove(to, ec);
+                fs::rename(kWork / "obj" / (stem + ".o"), to, ec);
+                if (ec) continue;
+            }
+            list += stem + " " + key + "\n";
+        }
+        std::vector<fs::path> old;
+        for (const auto &entry : fs::directory_iterator(kReady, ec))
+            if (!key_.count(entry.path().stem().string())) old.push_back(entry.path());
+        for (const fs::path &f : old) fs::remove(f, ec);
+        std::ofstream(kReady / "lista.txt") << list;
+    }
+
+private:
+    std::map<std::string, Bytes> texts_;
+    std::map<std::string, std::string> key_;
+    std::set<std::string> have_;
+};
+
+std::vector<fs::path> game_sources() {
     std::vector<fs::path> sources;
     for (const auto &entry : fs::directory_iterator(kWork / "gerado"))
         if (entry.path().extension() == ".cpp") sources.push_back(entry.path());
     std::sort(sources.begin(), sources.end(), [](const auto &a, const auto &b) { return fs::file_size(a) > fs::file_size(b); });
+    return sources;
+}
+
+void compile_all(unsigned asked, const std::vector<fs::path> &sources, const Ready &kept) {
     fs::create_directories(kWork / "obj");
 
     // o que ja ficou pronto numa montagem interrompida nao e compilado de novo
     std::vector<fs::path> todo;
     for (const auto &source : sources)
-        if (!fs::exists(kWork / "obj" / (source.stem().string() + ".o"))) todo.push_back(source);
+        if (!fs::exists(kept.object(source.stem().string()))) todo.push_back(source);
     const std::size_t total = sources.size(), ready = total - todo.size();
     const unsigned workers = worker_count(asked);
     g_progress.total = total;
@@ -311,13 +400,15 @@ void compile_all(unsigned asked) {
     if (stop) fail(error);
 }
 
-void link_game() {
+void link_game(const std::vector<fs::path> &sources, const Ready &kept) {
     const std::string fresh = (kWork / "un5.exe").generic_string();
     std::ofstream list(kWork / "ligar.rsp");
     list << "-lldmingw\n-NOLOGO\n-MACHINE:X64\n-SUBSYSTEM:WINDOWS\n-STACK:16777216\n-BASE:5368709120\n-ALTERNATENAME:__image_base__=__ImageBase\n-OUT:" << fresh << "\n";
     for (const auto &entry : fs::directory_iterator("motor/obj")) list << entry.path().generic_string() << "\n";
-    for (const auto &entry : fs::directory_iterator(kWork / "obj"))
-        if (entry.path().extension() == ".o" && entry.path().stem().extension() != ".parcial") list << entry.path().generic_string() << "\n";
+    std::vector<std::string> objects;
+    for (const fs::path &source : sources) objects.push_back(kept.object(source.stem().string()).generic_string());
+    std::sort(objects.begin(), objects.end());
+    for (const std::string &o : objects) list << o << "\n";
     for (const char *folder : {"motor/lib", "motor/sistema"})
         for (const auto &entry : fs::directory_iterator(folder)) list << entry.path().generic_string() << "\n";
     list.close();
@@ -335,9 +426,7 @@ void upgrade_config() {
 }
 
 // Guarda onde estao a ISO e as texturas, sem mexer nas outras escolhas da pessoa.
-void write_config(const std::string &iso, const std::string &textures) {
-    std::vector<std::pair<std::string, std::string>> wanted{{"disco=", iso}};
-    if (!textures.empty()) wanted.insert(wanted.end(), {{"pacote_texturas=", textures}, {"texturas_hd=", "1"}});
+void write_keys(std::vector<std::pair<std::string, std::string>> wanted) {
     upgrade_config();
     std::vector<std::string> lines;
     if (std::ifstream in("config.ini"); in)
@@ -356,6 +445,12 @@ void write_config(const std::string &iso, const std::string &textures) {
     for (const auto &line : lines) out << line << "\n";
     out.close();
     if (!out) fail(T("Não consegui gravar o config.ini.", "Could not write config.ini."));
+}
+
+void write_config(const std::string &iso, const std::string &textures) {
+    std::vector<std::pair<std::string, std::string>> wanted{{"disco=", iso}};
+    if (!textures.empty()) wanted.insert(wanted.end(), {{"pacote_texturas=", textures}, {"texturas_hd=", "1"}});
+    write_keys(std::move(wanted));
 }
 
 Bytes game_program(Iso &disc) {
@@ -390,6 +485,16 @@ std::string read_config(const std::string &key) {
         if (line.rfind(key + "=", 0) == 0) return line.substr(key.size() + 1);
     }
     return {};
+}
+
+void save_language(bool en) {
+    g_language = en ? 2 : 1;
+    try { write_keys({{"idioma=", std::to_string(g_language)}}); } catch (const Failure &) {}  // sem gravar, vale so nesta janela
+}
+
+bool is_update() {
+    std::error_code ec;
+    return fs::exists(kReady / "lista.txt", ec);
 }
 
 void cancel_build() {
@@ -437,10 +542,19 @@ void build(const std::string &iso, const std::string &textures, unsigned workers
     }
 
     g_progress.step = 3;
-    compile_all(workers);
+    const std::vector<fs::path> sources = game_sources();
+    const Ready kept(sources);
+    compile_all(workers, sources, kept);
 
     g_progress.step = 4;
-    link_game();
+    try {
+        link_game(sources, kept);
+    } catch (...) {  // uma peca guardada pode ter estragado: na proxima tentativa faz todas de novo
+        std::error_code ec;
+        fs::remove(kReady / "lista.txt", ec);
+        throw;
+    }
+    kept.keep();
     fs::create_directories("save");
     write_config(iso, textures);
     std::ofstream(kBuilt) << kVersion << "\n";

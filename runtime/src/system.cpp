@@ -449,7 +449,7 @@ bool load_state(const std::string &path) {
         // guarda o ponto atual, para o "desfazer" do menu
         const std::size_t slash = path.find_last_of("/\\");
         const std::string undo = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "desfazer.sav";
-        if (undo != path && g_frames > 0 && path.find("capitulo_") == std::string::npos) save_state(undo);  // o capitulo extra nao gasta o "desfazer"
+        if (undo != path && g_frames > 0 && path.find("capitulo_") == std::string::npos && path.find("comparar.sav") == std::string::npos) save_state(undo);  // capitulo extra e comparacao nao gastam o "desfazer"
         const bool pal = g_options.pal;
         if (!load_state(raw.data(), raw.size())) return false;
         g_options.pal = pal;  // o ritmo e o do menu, nao o de quando salvou

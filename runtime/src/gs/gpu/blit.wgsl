@@ -7,11 +7,16 @@ struct Blit {
     out_width: u32,
     out_height: u32,
     options: u32,
+    look: vec4<f32>,  // [Projeto N] brilho, contraste, saturacao, temperatura
+    extra: vec4<f32>,  // nitidez dos videos, divisao do antes e depois (negativo = desligada), inicio da imagem de antes e o que vale nela (bits; os mesmos de options, 256 = cores)
 }
 
 @group(0) @binding(0) var<storage, read> pixels: array<u32>;
 @group(0) @binding(1) var<uniform> blit: Blit;
 @group(0) @binding(2) var smoothed: texture_2d<f32>;  // [Projeto N] imagem ja suavizada pelo SMAA (options & 4)
+
+var<private> before: bool = false;  // desenhando o lado "antes": a imagem guardada
+var<private> opts: u32 = 0u;
 
 // options: 1 = suavizacao rapida, 2 = reducao por area, 4 = usa a imagem do SMAA, 8 = linhas de TV, 16 = TV de tubo
 
@@ -32,7 +37,8 @@ fn vs(@builtin(vertex_index) i: u32) -> VertexOut {
 fn texel(base: u32, x: i32, y: i32) -> vec4<f32> {
     let cx = u32(clamp(x, 0, i32(blit.width) - 1));
     let cy = u32(clamp(y, 0, i32(blit.height) - 1));
-    if ((blit.options & 4u) != 0u) { return textureLoad(smoothed, vec2<u32>(cx, cy), 0); }
+    if (before) { return unpack4x8unorm(pixels[bitcast<u32>(blit.extra.z) + cy * blit.width + cx]); }
+    if ((opts & 4u) != 0u) { return textureLoad(smoothed, vec2<u32>(cx, cy), 0); }
     return unpack4x8unorm(pixels[base + cy * blit.width + cx]);
 }
 
@@ -60,7 +66,7 @@ fn area(base: u32, t: vec2<f32>, ratio: vec2<f32>) -> vec4<f32> {
 fn sample(base: u32, uv: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(f32(blit.width), f32(blit.height));
     let ratio = size / vec2<f32>(f32(blit.out_width), f32(blit.out_height));
-    if ((blit.options & 2u) != 0u && max(ratio.x, ratio.y) > 1.0) { return area(base, uv * size, max(ratio, vec2<f32>(1.0))); }
+    if ((opts & 2u) != 0u && max(ratio.x, ratio.y) > 1.0) { return area(base, uv * size, max(ratio, vec2<f32>(1.0))); }
     let scale = max(floor(vec2<f32>(f32(blit.out_width), f32(blit.out_height)) / size), vec2<f32>(1.0));
     let t = uv * size;
     let d = fract(t) - 0.5;
@@ -77,7 +83,7 @@ fn sample(base: u32, uv: vec2<f32>) -> vec4<f32> {
 
 fn scene(uv: vec2<f32>) -> vec3<f32> {
     var c = sample(blit.current, uv).rgb;
-    if (blit.blend != 0u && (blit.options & 4u) == 0u) { c = (c + sample(blit.previous, uv).rgb) * 0.5; }
+    if (blit.blend != 0u && (opts & 4u) == 0u && !before) { c = (c + sample(blit.previous, uv).rgb) * 0.5; }
     return c;
 }
 
@@ -107,7 +113,7 @@ fn edge_aa(uv: vec2<f32>, center: vec3<f32>) -> vec3<f32> {
 // [Projeto N] Filtro de TV antiga: 240 linhas, como a imagem que uma TV de tubo mostrava.
 fn picture(uv: vec2<f32>) -> vec3<f32> {
     let c = scene(uv);
-    if ((blit.options & 1u) != 0u) { return edge_aa(uv, c); }
+    if ((opts & 1u) != 0u) { return edge_aa(uv, c); }
     return c;
 }
 
@@ -142,14 +148,50 @@ fn tube(position: vec2<f32>, uv: vec2<f32>) -> vec3<f32> {
     return c * shade * edge.x * edge.y;
 }
 
+// Videos do disco (512x448, aumentados na hora de desenhar): realca as bordas conforme o contraste em volta, sem criar halo
+fn sharpen(uv: vec2<f32>, center: vec3<f32>, amount: f32) -> vec3<f32> {
+    let step = 1.0 / vec2<f32>(512.0, 448.0);
+    let a = scene(uv - vec2<f32>(0.0, step.y));
+    let b = scene(uv - vec2<f32>(step.x, 0.0));
+    let d = scene(uv + vec2<f32>(step.x, 0.0));
+    let e = scene(uv + vec2<f32>(0.0, step.y));
+    let low = min(center, min(min(a, b), min(d, e)));
+    let high = max(center, max(max(a, b), max(d, e)));
+    let room = sqrt(clamp(min(low, 1.0 - high) / max(high, vec3<f32>(0.004)), vec3<f32>(0.0), vec3<f32>(1.0)));
+    let w = -room * mix(0.10, 0.20, amount);
+    return clamp((center + (a + b + d + e) * w) / (1.0 + 4.0 * w), low - 0.04, high + 0.04);
+}
+
+fn grade(c: vec3<f32>) -> vec3<f32> {
+    var o = c * vec3<f32>(1.0 + blit.look.w * 0.10, 1.0 + blit.look.w * 0.015, 1.0 - blit.look.w * 0.12);
+    o = (o - 0.46) * blit.look.y + 0.46 + blit.look.x;
+    let grey = luma(o);
+    // o que ja e muito colorido ganha menos (senao o laranja e o verde estouram)
+    let vivid = max(o.r, max(o.g, o.b)) - min(o.r, min(o.g, o.b));
+    let gain = select(blit.look.z, 1.0 + (blit.look.z - 1.0) * (1.0 - 0.6 * clamp(vivid, 0.0, 1.0)), blit.look.z > 1.0);
+    return vec3<f32>(grey) + (o - grey) * gain;
+}
+
 @fragment
 fn fs(in: VertexOut) -> @location(0) vec4<f32> {
     var c: vec3<f32>;
-    if ((blit.options & 16u) != 0u) { c = tube(in.position.xy, in.uv); }
+    opts = blit.options;
+    let split = blit.extra.y;
+    if (split >= 0.0) {
+        let far = abs(in.uv.x - split) * f32(blit.out_width);
+        if (far < 1.5) { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }
+        if (in.uv.x < split) {
+            before = true;
+            opts = bitcast<u32>(blit.extra.w);
+        }
+    }
+    if ((opts & 16u) != 0u) { c = tube(in.position.xy, in.uv); }
     else {
         c = picture(in.uv);
-        if ((blit.options & 8u) != 0u) { c = beam(in.uv, c, 0.38) * 1.10; }
+        if (blit.extra.x > 0.0 && !before) { c = sharpen(in.uv, c, blit.extra.x); }
+        if ((opts & 8u) != 0u) { c = beam(in.uv, c, 0.38) * 1.10; }
     }
+    if (!before || (opts & 256u) != 0u) { c = grade(c); }
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 

@@ -130,7 +130,7 @@ option(PS2_HOST_OBJECTS "Build the game-independent objects and the Windows buil
 if(PS2_HOST_OBJECTS AND WIN32)
     enable_language(RC)
     find_package(SDL2 REQUIRED)
-    add_library(ps2host OBJECT host/main.cpp host/window.cpp host/pn_menu.cpp host/pn_capitulo.cpp host/pn_heroes.cpp host/pn_h3texto.cpp host/pn_ritmo.cpp host/pn_dialogo.cpp host/pn_ui.cpp host/res/un5.rc
+    add_library(ps2host OBJECT host/main.cpp host/window.cpp host/pn_menu.cpp host/pn_capitulo.cpp host/pn_heroes.cpp host/pn_h3texto.cpp host/pn_ritmo.cpp host/pn_desempenho.cpp host/pn_rede.cpp host/pn_dialogo.cpp host/pn_ui.cpp host/res/un5.rc
         third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
         third_party/imgui/imgui_widgets.cpp third_party/imgui/backends/imgui_impl_sdl2.cpp
         third_party/imgui/backends/imgui_impl_wgpu.cpp)
@@ -138,7 +138,7 @@ if(PS2_HOST_OBJECTS AND WIN32)
     target_compile_definitions(ps2host PRIVATE PS2_WINDOW IMGUI_IMPL_WEBGPU_BACKEND_WGPU)
     target_compile_options(ps2host PRIVATE -U_WIN32_WINNT -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00)
     target_link_libraries(ps2host PRIVATE ps2runtime SDL2::SDL2)
-    add_executable(montador WIN32 montador/montador.cpp montador/janela.cpp montador/montador.rc
+    add_executable(montador WIN32 montador/montador.cpp montador/janela.cpp montador/arte.cpp montador/montador.rc
         third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
         third_party/imgui/imgui_widgets.cpp third_party/imgui/backends/imgui_impl_sdl2.cpp)
     set_target_properties(montador PROPERTIES OUTPUT_NAME Amaterasu)
@@ -146,7 +146,7 @@ if(PS2_HOST_OBJECTS AND WIN32)
     target_compile_definitions(montador PRIVATE SDL_MAIN_HANDLED)
     target_compile_options(montador PRIVATE -U_WIN32_WINNT -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00)
     # SDL embutido: o Montador precisa abrir (e explicar o problema) mesmo se a pasta estiver incompleta
-    target_link_libraries(montador PRIVATE SDL2::SDL2-static bcrypt comdlg32 shell32 ole32)
+    target_link_libraries(montador PRIVATE SDL2::SDL2-static bcrypt comdlg32 shell32 ole32 uuid)
     target_link_options(montador PRIVATE -s)
 endif()
 
@@ -197,7 +197,7 @@ if(PS2_GENERATED)
         target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
         target_link_libraries(ps2run PRIVATE SDL2::SDL2)
         # [Projeto N] menu de configuracoes (Dear ImGui, MIT) desenhado por cima da imagem pela WebGPU
-        target_sources(ps2run PRIVATE host/pn_menu.cpp host/pn_capitulo.cpp host/pn_heroes.cpp host/pn_h3texto.cpp host/pn_ritmo.cpp host/pn_dialogo.cpp host/pn_ui.cpp
+        target_sources(ps2run PRIVATE host/pn_menu.cpp host/pn_capitulo.cpp host/pn_heroes.cpp host/pn_h3texto.cpp host/pn_ritmo.cpp host/pn_desempenho.cpp host/pn_rede.cpp host/pn_dialogo.cpp host/pn_ui.cpp
             third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
             third_party/imgui/imgui_widgets.cpp third_party/imgui/backends/imgui_impl_sdl2.cpp
             third_party/imgui/backends/imgui_impl_wgpu.cpp)

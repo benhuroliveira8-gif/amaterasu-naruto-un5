@@ -40,3 +40,8 @@ estados/
 copias/
 !traducao/palavras/*.png
 !traducao/heroes3/*.png
+
+# criados pelo jogo
+cache_hd/
+relatos/
+prontos/

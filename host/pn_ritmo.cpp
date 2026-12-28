@@ -1,5 +1,6 @@
 // [Projeto N] Ver pn_ritmo.hpp.
 #include "pn_ritmo.hpp"
+#include "pn_desempenho.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -112,26 +113,31 @@ void Clock::note(double late_ms) {
     if (last_) {
         const double ms = static_cast<double>(now - last_) * 1000.0 / freq();
         if (ms < 1000.0) {  // mais que isso foi pausa ou tela de carregamento
+            const std::lock_guard<std::mutex> lock(mutex_);
             times_.push_back(static_cast<float>(ms));
             worst_ = std::max(worst_, ms);
+            pn_desempenho::frame(ms, late_ms > 4.0);
         }
         if (late_ms > 4.0) ++late_;
     }
     last_ = now;
     if (!log_at_) log_at_ = now;
-    if (static_cast<double>(now - log_at_) > freq() * 60.0) report();
+    // sessoes curtas tambem precisam da medida: 15 s, mais 15 s, e depois uma por minuto (e ao fechar o jogo)
+    if (static_cast<double>(now - log_at_) > freq() * (reports_ < 2 ? 15.0 : 60.0)) report();
 }
 
 void Clock::report() {
+    const std::lock_guard<std::mutex> lock(mutex_);
     log_at_ = SDL_GetPerformanceCounter();
-    if (times_.size() > 120) {
+    ++reports_;
+    if (times_.size() > 30) {  // num PC lento, 15 segundos rendem poucos quadros
         std::vector<float> t = times_;
         std::sort(t.begin(), t.end());
         double sum = 0.0;
         for (const float x : t) sum += x;
         const auto at = [&](double q) { return static_cast<double>(t[std::min(t.size() - 1, static_cast<std::size_t>(q * static_cast<double>(t.size())))]); };
-        std::fprintf(stderr, "[ritmo] %s: %zu quadros, media %.2f fps, 99%% ate %.1f ms, 99,9%% ate %.1f ms, pior %.1f ms, atrasados %u, tela %d Hz%s\n", name_, t.size(),
-                     1000.0 * static_cast<double>(t.size()) / sum, at(0.99), at(0.999), worst_, late_, g_refresh.load(), g_primary.load() ? "" : " (secundaria)");
+        std::fprintf(stderr, "[ritmo] %s: %zu quadros, media %.2f fps, 99%% ate %.1f ms, 99,9%% ate %.1f ms, pior %.1f ms, atrasados %u, tela %d Hz%s%s\n", name_, t.size(),
+                     1000.0 * static_cast<double>(t.size()) / sum, at(0.99), at(0.999), worst_, late_, g_refresh.load(), g_primary.load() ? "" : " (secundaria)", pn_desempenho::log_line().c_str());
     }
     times_.clear();
     late_ = 0;

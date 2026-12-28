@@ -17,5 +17,6 @@ void write_fifo(const std::uint8_t *qword);
 void read_fifo(std::uint8_t *qword);
 void dma_started(int channel);
 void stats();
+bool playing();  // [Projeto N] um video do disco esta tocando
 
 }

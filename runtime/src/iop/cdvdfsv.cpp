@@ -10,6 +10,9 @@
 #include <ctime>
 #include <vector>
 
+#include <atomic>
+namespace ps2 { std::atomic<bool> g_story_ending{false}; }  // [Projeto N] o jogo pediu o video final da historia
+
 namespace ps2::iop::kernel {
 
 namespace {
@@ -155,6 +158,7 @@ void install_cdvdfsv() {
             set_ee32(args + 4, entry->size);
         }
         std::fprintf(stderr, "[cdvdfsv] search %s -> %s\n", path.c_str(), entry ? "found" : "missing");
+        if (path.find("DA3999") != std::string::npos || path.find("da3999") != std::string::npos) g_story_ending = true;  // [Projeto N] video dos creditos
         set_ee32(ret, entry ? 1u : 0u);
         return true;
     });

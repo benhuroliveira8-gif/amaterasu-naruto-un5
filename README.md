@@ -21,11 +21,11 @@ Não precisa instalar compilador nem Python: vai tudo na pasta. Mais detalhes no
 Se a imagem falhar por causa do driver, defina a variável de ambiente `AMATERASU_GPU` como `vulkan` ou `dx12`.
 
 ### Atualizar
-Extraia o pacote novo por cima da pasta antiga e monte de novo. O save e as configurações continuam lá.
+Extraia o pacote novo por cima da pasta antiga e monte de novo: só as partes que mudaram são refeitas. O save e as configurações continuam lá.
 As mudanças de cada versão estão em [NOVIDADES.md](NOVIDADES.md).
 
 ### Achou um defeito?
-Aperte **F9** na hora e abra uma *issue* com a imagem da pasta `capturas` e o `logs/jogo.log`.
+Aperte **F9** na hora, use **F1 > Desempenho > Relatar um problema** e abra uma *issue* com o .zip da pasta `relatos` e a imagem da pasta `capturas`.
 **Não envie** `estado.bin`, a pasta `estados`, `motor/un5.exe`, ISO ou texturas: contêm partes do jogo e serão apagados.
 
 ## Expansão: Ultimate Ninja Heroes 3
@@ -46,6 +46,8 @@ O pacote é gerado no Linux com `scripts/pacote_windows.sh` (as dependências es
 ## Recursos
 - **Jogo em português do Brasil** (falas, menus e palavras das imagens): deixe o jogo em **espanhol** e ligue em F1 > Gráficos
 - Resolução interna de 1x a 5x e suavização de bordas
+- Qualidade em um clique (Leve, Equilibrado, Máximo), com ajuste automático na primeira vez e página de desempenho
+- Visual melhorado, opcional: sombra suave, brilho nos golpes, luz nos personagens, chão nítido e cores, com antes e depois
 - Tela 16:9 e ritmo de 60 ou 50 Hz
 - Menu de configurações no jogo (F1), em português ou inglês: gráficos, tela, áudio, controles e salvar
 - Interface na proporção certa em 16:9 (barras de vida, retratos, mapa e textos)

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 namespace pn_ritmo {
@@ -25,7 +26,8 @@ private:
     const char *name_;
     std::uint64_t next_ = 0, last_ = 0, log_at_ = 0;
     std::vector<float> times_;
-    unsigned late_ = 0;
+    unsigned late_ = 0, reports_ = 0;
+    std::mutex mutex_;  // o resumo final sai da thread da janela
     double worst_ = 0.0;
 };
 

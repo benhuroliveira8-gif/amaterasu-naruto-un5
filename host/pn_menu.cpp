@@ -3,8 +3,12 @@
 #include "pn_capitulo.hpp"
 #include "pn_heroes.hpp"
 #include "pn_dialogo.hpp"
+#include "pn_controle.hpp"
 #include "pn_ui.hpp"
 #include "versao.hpp"
+#include "pn_desempenho.hpp"
+#include "pn_rede.hpp"
+#include "../runtime/src/gs/gpu/pn_visual.hpp"
 
 #include "ps2/salvar.hpp"
 #include "ps2/traducao.hpp"
@@ -62,6 +66,8 @@ void set_vsync(bool on);
 void set_sharp_shadows(bool on);
 }
 
+namespace ps2 { extern std::atomic<bool> g_story_ending; }
+namespace ps2::ipu { bool playing(); }
 namespace ps2::gs::hud {
 void set_enabled(bool on);
 }
@@ -78,6 +84,7 @@ Config g_cfg;
 std::string g_start_pack;       // pacote HD carregado nesta sessao
 int g_start_scale = 3;
 bool g_start_hz60 = true;
+bool g_first_time = false;      // sem escolha de qualidade ainda: vai pela placa de video
 std::size_t g_phrases = 0;      // frases lidas de traducao/pt-br.txt
 bool g_pack_found = false;
 bool g_hd_available = false;  // pacote carregado nesta sessao (PN_TEX_HD)
@@ -318,7 +325,9 @@ void copy_card() {
     g_copies_stale = true;
 }
 
+std::atomic<bool> g_card_saved{false};
 void card_saved() {  // chamado pela thread do jogo logo depois de gravar o cartao
+    g_card_saved = true;
     if (g_cfg.backup) std::thread(copy_card).detach();
 }
 
@@ -364,7 +373,198 @@ bool is_texture_pack(const std::string &dir) {
 
 void apply_vsync() { g_want_vsync = true; }
 
-void apply_edge_aa() { ps2::set_video_options((g_cfg.edge_aa == 1 ? 1u : g_cfg.edge_aa == 2 ? 4u : 0u) | (g_cfg.fine_downscale ? 2u : 0u) | (static_cast<std::uint32_t>(g_cfg.crt) << 3)); }
+std::uint32_t video_bits(const Config &c) { return (c.edge_aa == 1 ? 1u : c.edge_aa == 2 ? 4u : 0u) | (c.fine_downscale ? 2u : 0u) | (static_cast<std::uint32_t>(c.crt) << 3); }
+void apply_edge_aa() { ps2::set_video_options(video_bits(g_cfg)); }
+
+void apply_look(const Config &c) {
+    ps2::gs::gpu::Look l;
+    l.brightness = static_cast<float>(c.brightness) * 0.004f;
+    l.contrast = 1.0f + static_cast<float>(c.contrast) * 0.01f;
+    l.saturation = 1.0f + static_cast<float>(c.saturation) * 0.015f;
+    l.warmth = static_cast<float>(c.warmth) * 0.02f;
+    l.video = c.video_sharp ? 0.8f : 0.0f;
+    ps2::gs::gpu::set_look(l);
+}
+// Tudo o que muda na hora, sem reiniciar. Com o jogo parado no menu, quem chama deixa rodar alguns quadros (g_step).
+void apply_picture(const Config &c) {
+    ps2::set_video_options(video_bits(c));
+    apply_look(c);
+    const auto part = [](int v) { return static_cast<std::uint32_t>(v * 255 / 100); };
+    ps2::gs::gpu::set_scene_effects(part(c.glow) | (part(c.corner) << 8) | (part(c.rim) << 16));
+    ps2::gs::gpu::set_aniso(c.aniso);
+    ps2::gs::gpu::set_sharp_shadows(c.sharp_shadows);
+    if (g_hd_available) pn_hd::set_live(c.hd);
+}
+
+// ---------------- qualidade: Leve, Equilibrado, Maximo ----------------
+
+int screen_scale() {
+    SDL_DisplayMode dm{};
+    return SDL_GetDesktopDisplayMode(std::clamp(g_cfg.monitor, 0, std::max(0, SDL_GetNumVideoDisplays() - 1)), &dm) == 0 && dm.h > 0 ? std::clamp((dm.h + 447) / 448, 1, 5) : 3;
+}
+void preset(Config &c, int level) {  // o visual melhorado e as cores sao gosto de cada um: so o Leve desliga
+    c.scale = level == 0 ? 1 : level == 1 ? 2 : std::max(3, screen_scale());
+    c.edge_aa = level;
+    c.fine_downscale = level > 0;
+    c.sharp_shadows = level > 0;
+    c.aniso = level > 0;
+    if (level == 0) c.glow = c.corner = c.rim = 0, c.crt = 0;
+}
+int preset_of(const Config &c) {
+    for (int i = 0; i < 3; ++i) {
+        Config t = c;
+        preset(t, i);
+        if (t.scale == c.scale && t.edge_aa == c.edge_aa && t.fine_downscale == c.fine_downscale && t.sharp_shadows == c.sharp_shadows && t.aniso == c.aniso && t.glow == c.glow && t.corner == c.corner && t.rim == c.rim) return i;
+    }
+    return -1;
+}
+double target_fps() { return g_start_hz60 ? 60.0 / 1.001 : 50.0; }
+
+// O jogo esta pesado: desliga o que custa mais, uma coisa por vez (so com "Ajuste automatico" ligado)
+void tune() {
+    static Uint32 at = 0;
+    static bool told = false;
+    const Uint32 now = SDL_GetTicks();
+    if (now - at < 1000) return;
+    at = now;
+    if (g_launcher || paused() || fast_speed() > 1 || !pn_desempenho::struggling(target_fps())) return;
+    const char *what = nullptr;
+    if (g_cfg.auto_tune) {
+        if (g_cfg.glow || g_cfg.corner || g_cfg.rim) g_cfg.glow = g_cfg.corner = g_cfg.rim = 0, what = T("o visual melhorado", "the enhanced visuals");
+        else if (g_cfg.edge_aa == 2) g_cfg.edge_aa = 1, what = T("o SMAA (ficou a suavização rápida)", "SMAA (fast smoothing is on)");
+        else if (g_cfg.aniso) g_cfg.aniso = false, what = T("o chão nítido", "sharp floors");
+        else if (g_cfg.sharp_shadows || g_cfg.fine_downscale || g_cfg.edge_aa) g_cfg.sharp_shadows = g_cfg.fine_downscale = false, g_cfg.edge_aa = 0, what = T("a suavização e as sombras definidas", "smoothing and sharp shadows");
+    }
+    if (what) {
+        apply_picture(g_cfg);
+        save();
+        pn_desempenho::reset();
+        toast(std::string(T("O jogo estava pesado: desliguei ", "The game was running slowly: turned off ")) + what, 6000);
+    } else if (!told && preset_of(g_cfg) != 0) {
+        told = true;
+        toast(T("O jogo está pesado neste PC. Em F1 > Desempenho, escolha Leve.", "The game is running slowly on this PC. In F1 > Performance, choose Light."), 9000);
+    }
+}
+
+// ---------------- antes e depois ----------------
+// Guarda o momento, roda alguns quadros com a opcao desligada e guarda a imagem; volta ao mesmo momento e roda com ela ligada.
+enum Item { kAll, kHd, kFloor, kSmooth, kShadow, kGlow, kCorner, kRim, kColor, kItems };
+struct Compare {
+    bool on = false;
+    int phase = 0, item = kAll;
+    float split = 0.5f;
+    Uint32 since = 0;
+    bool file = false;
+} g_cmp;
+std::atomic<int> g_cmp_result{0};
+const char *const kCmpState = "estados/comparar.sav";
+
+Config compare_side(int item, bool after) {
+    Config c = g_cfg;
+    const bool all = item == kAll;
+    const auto pick = [&](auto &value, auto off, auto on) { value = after ? on : off; };
+    if (item == kHd) pick(c.hd, false, true);
+    if (item == kFloor) pick(c.aniso, false, true);
+    if (item == kSmooth) pick(c.edge_aa, 0, g_cfg.edge_aa ? g_cfg.edge_aa : 2);
+    if (item == kShadow) pick(c.sharp_shadows, false, true);
+    if (item == kGlow) pick(c.glow, 0, g_cfg.glow ? g_cfg.glow : 60);
+    if (item == kCorner) pick(c.corner, 0, g_cfg.corner ? g_cfg.corner : 50);
+    if (item == kRim) pick(c.rim, 0, g_cfg.rim ? g_cfg.rim : 60);
+    const bool plain = !g_cfg.brightness && !g_cfg.contrast && !g_cfg.saturation && !g_cfg.warmth;
+    if (item == kColor && after && plain) c.contrast = 8, c.saturation = 12;
+    if (item == kColor && !after) c.brightness = c.contrast = c.saturation = c.warmth = 0;
+    if (all && !after) {
+        c.hd = c.aniso = c.sharp_shadows = false;
+        c.glow = c.corner = c.rim = c.edge_aa = c.crt = 0;
+    }
+    return c;
+}
+void compare_done(bool loading, bool ok) { g_cmp_result = ok ? 1 : (loading ? 3 : 2); }
+void compare_go(int phase) { g_cmp.phase = phase; g_cmp.since = SDL_GetTicks(); }
+void compare_start(int item) {
+    ps2::gs::gpu::set_split(-1.0f);
+    g_cmp.item = item;
+    const bool first = !g_cmp.on;
+    g_cmp.on = true;
+    compare_go(first ? 1 : 3);
+}
+void compare_stop(const char *why = nullptr) {
+    g_cmp.on = false;
+    g_cmp.phase = 0;
+    ps2::gs::gpu::set_split(-1.0f);
+    apply_picture(g_cfg);
+    g_step = 6;
+    if (why) toast(why, 4000);
+}
+void compare_cleanup() {  // o ponto guardado ocupa uns 50 MB: so vale enquanto a comparacao esta aberta
+    if (g_cmp.on || !g_cmp.file) return;
+    std::error_code ec;
+    if (std::filesystem::remove(kCmpState, ec) || !ec) g_cmp.file = false;
+}
+void compare_run() {
+    if (!g_cmp.on) return;
+    if (!g_open.load()) { compare_stop(); return; }
+    const Uint32 now = SDL_GetTicks(), waited = now - g_cmp.since;
+    const auto request = [&](bool loading, int next) {
+        g_cmp_result = 0;
+        if (!ps2::request_state_operation(loading, kCmpState, compare_done)) return;
+        g_step = 3;
+        compare_go(next);
+    };
+    const auto rendered = [&] { return g_step.load() <= 0 && waited > 150; };
+    switch (g_cmp.phase) {
+    case 1: { std::error_code ec; std::filesystem::create_directories("estados", ec); g_cmp.file = true; request(false, 2); break; }
+    case 2: if (const int r = g_cmp_result.load()) { if (r == 1) compare_go(3); else compare_stop(T("Não consegui guardar este momento para comparar", "Could not keep this moment to compare")); } break;
+    case 3: if (rendered()) request(true, 4); break;
+    case 4: if (g_cmp_result.load() && rendered()) { apply_picture(compare_side(g_cmp.item, false)); g_step = 10; compare_go(5); } break;
+    case 5: if (rendered() && waited > 400) { ps2::gs::gpu::keep_before(); compare_go(6); } break;
+    case 6: if (ps2::gs::gpu::before_ready()) request(true, 7); break;
+    case 7: if (g_cmp_result.load() && rendered()) { apply_picture(compare_side(g_cmp.item, true)); g_step = 10; compare_go(8); } break;
+    case 8: if (rendered() && waited > 400) compare_go(9); break;
+    default: {
+        const Config b = compare_side(g_cmp.item, false);
+        std::uint32_t bits = video_bits(b);
+        if (bits & 4u) bits = (bits & ~4u) | 1u;  // o SMAA so existe para a imagem de agora; a rapida e quase igual
+        if (g_cmp.item != kColor && g_cmp.item != kAll) bits |= 256u;
+        ps2::gs::gpu::set_split(g_cmp.split, bits);
+        break;
+    }
+    }
+    if (g_cmp.phase < 9 && waited > 15000) compare_stop(T("A comparação demorou demais e foi cancelada", "The comparison took too long and was cancelled"));
+}
+
+// ---------------- reiniciar no mesmo lugar ----------------
+std::atomic<int> g_resume{0};  // 1 = pedido, 2 = guardou, 3 = nao deu
+const char *const kResumeState = "estados/continuar.sav";
+void restart_here() {
+    std::error_code ec;
+    std::filesystem::create_directories("estados", ec);
+    g_resume = 1;
+    if (g_launcher || pn_heroes::active() || !ps2::request_state_operation(false, kResumeState, [](bool, bool ok) { g_resume = ok ? 2 : 3; })) g_resume = 3;
+    else g_step = 3;
+}
+
+// ---------------- fim da historia: convite para o Heroes 3 ----------------
+bool g_invite = false;
+void watch_ending() {
+    static int phase = 0;
+    static Uint32 at = 0;
+    const Uint32 now = SDL_GetTicks();
+    if (g_cfg.ending_seen || !pn_heroes::available() || pn_heroes::active()) return;
+    if (static const bool test = std::getenv("PN_FIM") != nullptr; test && !phase) ps2::g_story_ending = true;
+    if (phase == 0 && ps2::g_story_ending.load() && ps2::ipu::playing()) phase = 1, at = now, g_card_saved = false;
+    if (phase == 1 && !ps2::ipu::playing() && !paused()) {
+        if (now - at < 3000) { phase = 0; ps2::g_story_ending = false; return; }  // so passou por ele
+        phase = 2, at = now;
+    }
+    // depois dos creditos o jogo pede para salvar: o convite espera o save (ou um minuto)
+    if (phase == 2 && !paused() && ((g_card_saved.load() && now - at > 6000) || now - at > 60000)) {
+        phase = 3;
+        g_cfg.ending_seen = true;
+        g_invite = true;
+        toggle();
+    }
+}
 
 int display_index() { return std::clamp(g_cfg.monitor, 0, std::max(0, SDL_GetNumVideoDisplays() - 1)); }
 
@@ -435,7 +635,8 @@ Config &cfg() { return g_cfg; }
 
 void load() {
     std::ifstream f(config_path());
-    if (!f) return;
+    g_first_time = true;
+    if (!f) { g_cfg.ptbr = !english(); return; }
     std::map<std::string, std::string> kv;
     for (std::string line; std::getline(f, line);) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -472,6 +673,21 @@ void load() {
     flag("copiar_save", g_cfg.backup);
     flag("reducao_fina", g_cfg.fine_downscale);
     flag("mostrar_fps", g_cfg.show_fps);
+    flag("chao_nitido", g_cfg.aniso);
+    num("brilho_golpes", g_cfg.glow, 0, 100);
+    num("sombra_cantos", g_cfg.corner, 0, 100);
+    num("luz_contorno", g_cfg.rim, 0, 100);
+    num("cor_brilho", g_cfg.brightness, -50, 50);
+    num("cor_contraste", g_cfg.contrast, -50, 50);
+    num("cor_saturacao", g_cfg.saturation, -50, 50);
+    num("cor_temperatura", g_cfg.warmth, -50, 50);
+    flag("videos_nitidos", g_cfg.video_sharp);
+    flag("ajuste_automatico", g_cfg.auto_tune);
+    num("tema", g_cfg.theme, 0, pn_ui::kThemeCount - 1);
+    flag("discord", g_cfg.discord);
+    flag("avisar_versao", g_cfg.news);
+    flag("fim_visto", g_cfg.ending_seen);
+    g_first_time = !kv.count("resolucao_interna");
     num("modo_tela", g_cfg.display_mode, 0, 1);  // o antigo 2 (exclusiva) prendia a janela na barra de tarefas
     num("monitor", g_cfg.monitor, 0, 16);
     num("janela_largura", g_cfg.window_w, 320, 16384);
@@ -526,6 +742,20 @@ void save() {
     f << "copiar_save=" << g_cfg.backup << "\n";
     f << "reducao_fina=" << g_cfg.fine_downscale << "\n";
     f << "mostrar_fps=" << g_cfg.show_fps << "\n";
+    f << "chao_nitido=" << g_cfg.aniso << "\n";
+    f << "brilho_golpes=" << g_cfg.glow << "\n";
+    f << "sombra_cantos=" << g_cfg.corner << "\n";
+    f << "luz_contorno=" << g_cfg.rim << "\n";
+    f << "cor_brilho=" << g_cfg.brightness << "\n";
+    f << "cor_contraste=" << g_cfg.contrast << "\n";
+    f << "cor_saturacao=" << g_cfg.saturation << "\n";
+    f << "cor_temperatura=" << g_cfg.warmth << "\n";
+    f << "videos_nitidos=" << g_cfg.video_sharp << "\n";
+    f << "ajuste_automatico=" << g_cfg.auto_tune << "\n";
+    f << "tema=" << g_cfg.theme << "\n";
+    f << "discord=" << g_cfg.discord << "\n";
+    f << "avisar_versao=" << g_cfg.news << "\n";
+    f << "fim_visto=" << g_cfg.ending_seen << "\n";
     f << "[tela]\n";
     f << "modo_tela=" << g_cfg.display_mode << "\n";
     f << "monitor=" << g_cfg.monitor << "\n";
@@ -582,6 +812,30 @@ void choose_pack() {
 
 void run_deferred() {
     state_messages();
+    compare_run();
+    compare_cleanup();
+    tune();
+    watch_ending();
+    if (const int r = g_resume.load(); r > 1) {
+        g_resume = 0;
+        if (r == 2) set_env("AMATERASU_CONTINUAR", kResumeState);
+        save();
+        g_restart = true;
+        SDL_Event quit{};
+        quit.type = SDL_QUIT;
+        SDL_PushEvent(&quit);
+    }
+    if (static Uint32 at = 0; SDL_GetTicks() - at > 2000) {
+        at = SDL_GetTicks();
+        pn_rede::discord(g_cfg.discord, pn_heroes::active() ? "Ultimate Ninja Heroes 3" : "Ultimate Ninja 5",
+                         g_launcher || g_open.load() ? T("No menu", "In the menu") : pn_heroes::active() ? T("Na expansão da história", "In the story expansion") : T("Jogando no PC", "Playing on PC"));
+    }
+    if (static bool told = false; !told && !g_launcher) {
+        if (const std::string v = pn_rede::newer_version(); !v.empty()) {
+            told = true;
+            toast(std::string(T("Saiu a versão ", "Version ")) + v + T(" do Amaterasu. Veja em F1.", " of Amaterasu is out. See F1."), 7000);
+        }
+    }
     if (g_want_pack) {
         g_want_pack = false;
         choose_pack();
@@ -648,7 +902,8 @@ void apply_startup(bool rate_from_args, bool patches_from_args) {
     std::error_code ec;
     g_pack_found = std::filesystem::is_directory(g_cfg.pack, ec);
     g_start_pack = g_cfg.pack;
-    if (!std::getenv("PS2_SCALE")) set_env("PS2_SCALE", std::to_string(g_cfg.scale));
+    if (g_first_time && !std::getenv("PS2_SCALE")) set_env("PN_AUTO", "1");  // a placa decide (attach_gpu le o resultado)
+    else if (!std::getenv("PS2_SCALE")) set_env("PS2_SCALE", std::to_string(g_cfg.scale));
     else g_start_scale = g_cfg.scale = std::clamp(std::atoi(std::getenv("PS2_SCALE")), 1, 5);
     if (const char *hd = std::getenv("PN_TEX_HD"); hd && *hd) {
         g_hd_available = true;  // veio do .bat: fica ligado
@@ -673,9 +928,9 @@ void apply_startup(bool rate_from_args, bool patches_from_args) {
     } else if (patches_from_args) {
         g_cfg.widescreen = ps2::g_options.widescreen;
     }
-    apply_edge_aa();
-    ps2::gs::gpu::set_sharp_shadows(g_cfg.sharp_shadows);
+    apply_picture(g_cfg);
     ps2::gs::hud::set_enabled(g_cfg.hud_ratio);
+    if (g_cfg.news) pn_rede::check_version();
     ps2::g_options.on_memcard_saved = card_saved;
     if (g_cfg.backup && list_copies().empty()) copy_card();
 }
@@ -684,6 +939,8 @@ void apply_startup(bool rate_from_args, bool patches_from_args) {
 
 void place_window(SDL_Window *window) {
     g_window = window;
+    SDL_DisplayMode dm{};
+    if (SDL_GetDesktopDisplayMode(display_index(), &dm) == 0) ps2::gs::gpu::set_screen_lines(dm.h);
     do_apply_display(true);
 }
 
@@ -895,8 +1152,15 @@ void quit_program(bool restart) {
     SDL_PushEvent(&quit);
 }
 
+void toggle_hd() {
+    if (!g_hd_available) return;
+    g_cfg.hd = !g_cfg.hd;
+    pn_hd::set_live(g_cfg.hd);
+    toast(g_cfg.hd ? T("Texturas HD: ligadas", "HD textures: on") : T("Texturas HD: desligadas", "HD textures: off"));
+}
+
 // Pergunta no meio da tela. true = confirmou
-bool confirm(const char *id, const char *title, const char *body, const char *yes) {
+bool confirm(const char *id, const char *title, const char *body, const char *yes, const char *no = nullptr) {
     bool result = false;
     const std::string name = std::string(title) + "###" + id;
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
@@ -908,14 +1172,14 @@ bool confirm(const char *id, const char *title, const char *body, const char *ye
         ImGui::Spacing();
         if (pn_ui::button(yes, Kind::primary)) { result = true; ImGui::CloseCurrentPopup(); }
         ImGui::SameLine();
-        if (pn_ui::button(T("Cancelar", "Cancel")) || ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) ImGui::CloseCurrentPopup();
+        if (pn_ui::button(no ? no : T("Cancelar", "Cancel")) || ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
     return result;
 }
 
-enum Page { kHome, kHeroes, kGraphics, kDisplay, kAudio, kControls, kSaves, kAbout, kPages };
-int g_page = kHome, g_page_wanted = -1, g_focus = -1;
+enum Page { kHome, kHeroes, kGraphics, kPerformance, kDisplay, kAudio, kControls, kSaves, kAbout, kPages };
+int g_page = kHome, g_page_wanted = -1, g_focus = -1, g_enter = 0;  // g_enter: passos para levar o destaque ao primeiro item da pagina
 
 void hd_toggle() {
     if (g_hd_available) {
@@ -989,6 +1253,13 @@ void page_home() {
                   });
     }
     ImGui::Dummy(ImVec2(0, 2.0f * g_scale));
+    if (const std::string v = pn_rede::newer_version(); !v.empty()) {
+        pn_ui::begin_card("versao");
+        const std::string title = std::string(T("Saiu a versão ", "Version ")) + v + T("", " is out");
+        Row r(title.c_str(), T("Baixe e extraia por cima da pasta do Amaterasu", "Download it and extract it over the Amaterasu folder"), 0.36f);
+        if (pn_ui::button(T("Ver no GitHub", "See on GitHub"), Kind::primary, ImVec2(-FLT_MIN, 0))) pn_desempenho::open_page(pn_rede::kReleases);
+        pn_ui::end_card();
+    }
     pn_ui::begin_card("rapido", T("Ajustes rápidos", "Quick settings"));
     hd_toggle();
     portuguese_toggle();
@@ -997,16 +1268,201 @@ void page_home() {
     pn_ui::end_card();
 }
 
+int g_theme_wanted = -1;  // o tema troca entre dois quadros, nunca no meio do desenho
+
+void quality_row() {
+    Row r(T("Qualidade", "Quality"), T("Leve é para vídeo integrado e PC antigo", "Light is for integrated graphics and older PCs"), 0.5f);
+    const char *names[] = {T("Leve", "Light"), T("Equilibrado", "Balanced"), T("Máximo", "Maximum")};
+    int i = preset_of(g_cfg);
+    if (pn_ui::segments("nivel", &i, names, 3)) {
+        preset(g_cfg, i);
+        apply_picture(g_cfg);
+        pn_desempenho::reset();
+        g_step = 6;
+    }
+    restart_note(g_cfg.scale != g_start_scale);
+}
+
+std::string system_text() {
+    const ps2::gs::gpu::Card card = ps2::gs::gpu::card();
+    const pn_desempenho::Summary s = pn_desempenho::summary(target_fps());
+    const auto h = pn_desempenho::history();
+    SDL_DisplayMode dm{};
+    SDL_GetDesktopDisplayMode(display_index(), &dm);
+    char t[900];
+    std::snprintf(t, sizeof t,
+                  "Placa de video: %s%s\nTela: %dx%d %d Hz\nResolucao interna: %dx\nTexturas HD: %s, %llu MB em uso, %llu MB reservados\n"
+                  "Ultimos segundos: %.1f de %.1f quadros por segundo, %.1f%% atrasados, pior quadro %.0f ms\n"
+                  "Ocupacao: placa %.0f%%, jogo %.0f%%, geometria %.0f%%, desenho %.0f%%\nMemoria do jogo: %.0f MB\nQuadros guardados: %zu\nExpansao Heroes 3: %s\n",
+                  card.name.c_str(), card.integrated ? " (integrada)" : "", dm.w, dm.h, dm.refresh_rate, static_cast<int>(card.scale), g_cfg.hd && g_hd_available ? "ligadas" : "desligadas",
+                  static_cast<unsigned long long>(card.textures >> 20), static_cast<unsigned long long>(card.reserved >> 20), s.fps, s.target, s.late_percent, s.worst_ms, s.load.gpu, s.load.game, s.load.geometry,
+                  s.load.drawing, s.load.memory_mb, h.size(), pn_heroes::active() ? "aberta" : pn_heroes::ready() ? "preparada" : "nao preparada");
+    return std::string("Projeto Amaterasu " AMATERASU_VERSAO "\n") + pn_desempenho::machine() + t;
+}
+
+void page_performance() {
+    const ps2::gs::gpu::Card card = ps2::gs::gpu::card();
+    const pn_desempenho::Summary s = pn_desempenho::summary(target_fps());
+    pn_ui::begin_card("agora", T("Agora", "Right now"));
+    if (pn_heroes::active()) pn_ui::text(T("Esta página mede o Ultimate Ninja 5. As opções do Heroes 3 ficam na página dele.", "This page measures Ultimate Ninja 5. Heroes 3 has its own options page."), 16.0f, pn_ui::kText);
+    else if (!s.ready) pn_ui::text(T("Jogue por alguns segundos e volte aqui: o painel mostra como o jogo está rodando.", "Play for a few seconds and come back: this panel shows how the game is running."), 16.0f, pn_ui::kText);
+    else {
+        const bool good = s.heavy == pn_desempenho::Heavy::nothing;
+        pn_ui::text(good ? T("Rodando bem", "Running well") : s.heavy == pn_desempenho::Heavy::gpu ? T("A placa de vídeo não está dando conta", "The graphics card can't keep up") : T("O processador não está dando conta", "The processor can't keep up"), 21.0f, good ? pn_ui::kGreen : pn_ui::kAccent, true);
+        pn_ui::text(good ? T("Seu PC tem folga para o que está ligado.", "Your PC has room for what is turned on.")
+                         : s.heavy == pn_desempenho::Heavy::gpu ? T("Escolha uma qualidade menor aqui embaixo. A resolução interna é o que mais pesa.", "Pick a lower quality below. Internal resolution weighs the most.")
+                                                                : T("Feche outros programas e, em notebook, use o carregador. O ritmo de 50 Hz também alivia.", "Close other programs and, on a laptop, plug in the charger. The 50 Hz speed also helps."), 15.0f, pn_ui::kDim);
+        const auto h = pn_desempenho::history();
+        if (h.size() > 2) {  // tempo de cada quadro: a linha e o alvo
+            const float w = ImGui::GetContentRegionAvail().x, height = 74.0f * g_scale, top = static_cast<float>(3000.0 / s.target);
+            const ImVec2 a = ImGui::GetCursorScreenPos();
+            ImDrawList *d = ImGui::GetWindowDrawList();
+            d->AddRectFilled(a, ImVec2(a.x + w, a.y + height), IM_COL32(15, 17, 24, 255), 8.0f * g_scale);
+            const float aim = a.y + height * (1.0f - static_cast<float>(1000.0 / s.target) / top);
+            d->AddLine(ImVec2(a.x, aim), ImVec2(a.x + w, aim), IM_COL32(255, 255, 255, 46), 1.0f);
+            const float bar = w / 240.0f;
+            for (std::size_t i = 0; i < h.size(); ++i) {
+                const float x = a.x + bar * static_cast<float>(240 - h.size() + i), v = std::min(h[i] / top, 1.0f);
+                d->AddRectFilled(ImVec2(x, a.y + height * (1.0f - v)), ImVec2(x + std::max(1.0f, bar - 1.0f), a.y + height), h[i] > 1300.0 / s.target ? IM_COL32(236, 92, 84, 255) : pn_ui::kGreen);
+            }
+            ImGui::Dummy(ImVec2(w, height));
+            pn_ui::note(T("Cada barra é um quadro. Verde: no tempo certo. Vermelho: atrasou.", "Each bar is a frame. Green: on time. Red: late."));
+        }
+        char t[96];
+        const auto line = [&](const char *name, const char *help, const char *format, double a, double b = 0) { std::snprintf(t, sizeof t, format, a, b); Row r(name, help, 0.32f); ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(t); };
+        line(T("Quadros por segundo", "Frames per second"), nullptr, T("%.0f de %.0f", "%.0f of %.0f"), s.fps, s.target);
+        line(T("Quadros atrasados", "Late frames"), T("Até 1% não se percebe", "Up to 1% goes unnoticed"), "%.1f%%", s.late_percent);
+        if (s.load.gpu > 0.5) line(T("Placa de vídeo ocupada", "Graphics card in use"), card.name.c_str(), "%.0f%%", s.load.gpu);
+        line(T("Processador ocupado", "Processor in use"), T("A parte mais cheia: perto de 100% é o limite", "The busiest part: near 100% is the limit"), "%.0f%%", std::max({s.load.game, s.load.geometry, s.load.drawing}));
+        if (card.reserved > (64u << 20)) line(T("Memória das texturas HD", "HD texture memory"), nullptr, "%.0f MB", static_cast<double>(card.reserved) / 1048576.0);
+    }
+    pn_ui::end_card();
+
+    pn_ui::begin_card("ajuste", T("Deixar mais leve", "Make it lighter"));
+    quality_row();
+    if (g_cfg.scale != g_start_scale && !g_launcher) {
+        Row r(T("A resolução muda ao reiniciar", "Resolution changes after a restart"), T("Você volta para este mesmo ponto", "You return to this same point"), 0.36f);
+        if (pn_ui::button(T("Reiniciar agora", "Restart now"), Kind::primary, ImVec2(-FLT_MIN, 0))) restart_here();
+    }
+    if (static std::uint64_t kept = ~0ull; g_hd_available) {  // texturas ja abertas uma vez, guardadas em cache_hd
+        std::error_code ec;
+        static Uint32 at = 0;
+        if (kept == ~0ull || SDL_GetTicks() - at > 5000) {
+            at = SDL_GetTicks(), kept = 0;
+            for (std::filesystem::directory_iterator it("cache_hd", ec), end; !ec && it != end; it.increment(ec)) kept += it->file_size(ec);
+        }
+        char t[96];
+        std::snprintf(t, sizeof t, T("%.0f MB na pasta cache_hd. Abrem bem mais rápido", "%.0f MB in the cache_hd folder. They open much faster"), static_cast<double>(kept) / 1048576.0);
+        Row r(T("Texturas HD já preparadas", "Prepared HD textures"), t, 0.32f);
+        ImGui::BeginDisabled(!kept);
+        if (pn_ui::button(T("Apagar", "Delete"), Kind::normal, ImVec2(-FLT_MIN, 0))) {
+            std::vector<std::filesystem::path> files;
+            for (std::filesystem::directory_iterator it("cache_hd", ec), end; !ec && it != end; it.increment(ec)) if (it->path().extension() == ".pnh") files.push_back(it->path());
+            for (const auto &f : files) std::filesystem::remove(f, ec);
+            kept = ~0ull;
+        }
+        ImGui::EndDisabled();
+    }
+    { Row r(T("Ajuste automático", "Automatic adjustment"), T("Desliga efeitos sozinho quando o jogo pesar", "Turns effects off by itself when the game slows down")); pn_ui::toggle("auto", &g_cfg.auto_tune); }
+    { Row r(T("Mostrar os quadros por segundo", "Show frames per second")); pn_ui::toggle("fps2", &g_cfg.show_fps); }
+    pn_ui::end_card();
+
+    static std::string report;
+    pn_ui::begin_card("relato", T("Relatar um problema", "Report a problem"));
+    pn_ui::note(T("Junta em um .zip o registro do jogo, suas configurações e os dados do PC. Não leva nada do jogo nem o seu nome de usuário. Nada é enviado sozinho.",
+                  "Puts the game's log, your settings and your PC's details in a .zip. It includes nothing from the game and not your user name. Nothing is sent by itself."));
+    if (pn_ui::button(T("Preparar relato", "Prepare report"), Kind::primary)) {
+        report = pn_desempenho::write_report(system_text());
+        toast(report.empty() ? T("Não consegui gravar o relato", "Could not write the report") : T("Relato pronto, na pasta relatos", "Report ready, in the \"relatos\" folder"), 4000);
+    }
+    if (!report.empty()) {
+        ImGui::SameLine();
+        if (pn_ui::button(T("Mostrar o arquivo", "Show the file"))) pn_desempenho::show_file(report);
+        ImGui::SameLine();
+        if (pn_ui::button(T("Abrir o GitHub", "Open GitHub"))) pn_desempenho::open_page("https://github.com/benhuroliveira8-gif/amaterasu-naruto-un5/issues/new");
+        pn_ui::note(T("Arraste o .zip para o texto do relato e conte o que aconteceu.", "Drag the .zip into the report text and tell us what happened."));
+    }
+    pn_ui::end_card();
+}
+
+// Barra da comparacao: o jogo aparece inteiro, dividido por uma linha que o jogador arrasta
+void draw_compare(float w, float h) {
+    static const char *const pt[kItems] = {"Tudo", "Texturas HD", "Chão nítido", "Suavização", "Sombras definidas", "Brilho dos golpes", "Sombra nos cantos", "Luz de contorno", "Cores"};
+    static const char *const en[kItems] = {"Everything", "HD textures", "Sharp floors", "Smoothing", "Sharp shadows", "Attack glow", "Corner shadows", "Rim light", "Colors"};
+    const bool ready = g_cmp.phase == 9;
+    ImGuiIO &io = ImGui::GetIO();
+    ImDrawList *d = ImGui::GetBackgroundDrawList();
+    const float aspect = g_cfg.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f, vw = std::min(w, h * aspect), left = (w - vw) * 0.5f;
+    if (ready) {
+        if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && !io.WantCaptureMouse) g_cmp.split = (io.MousePos.x - left) / vw;
+        const float move = io.DeltaTime * 0.45f;
+        if (ImGui::IsKeyDown(ImGuiKey_LeftArrow) || ImGui::IsKeyDown(ImGuiKey_GamepadDpadLeft)) g_cmp.split -= move;
+        if (ImGui::IsKeyDown(ImGuiKey_RightArrow) || ImGui::IsKeyDown(ImGuiKey_GamepadDpadRight)) g_cmp.split += move;
+        if (const float s = pn_controle::axis(SDL_CONTROLLER_AXIS_RIGHTX); s != 0.0f) g_cmp.split += s * move * 1.6f;
+        if (ImGui::IsKeyDown(ImGuiKey_GamepadL2)) g_cmp.split = 0.98f;  // segurar L2: so o antes. R2: so o depois
+        if (ImGui::IsKeyDown(ImGuiKey_GamepadR2)) g_cmp.split = 0.02f;
+        if (ImGui::IsKeyReleased(ImGuiKey_GamepadL2) || ImGui::IsKeyReleased(ImGuiKey_GamepadR2)) g_cmp.split = 0.5f;
+        g_cmp.split = std::clamp(g_cmp.split, 0.02f, 0.98f);
+        const float x = left + vw * g_cmp.split, y = h * 0.09f, px = 17.0f * g_scale;
+        const auto tag = [&](const char *t, bool on_left) {
+            const ImVec2 size = (g_font_bold ? g_font_bold : g_font)->CalcTextSizeA(px, 9999.0f, 0.0f, t);
+            const float pad = 9.0f * g_scale, x0 = on_left ? x - size.x - pad * 3 : x + pad;
+            d->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + size.x + pad * 2, y + size.y + pad), IM_COL32(12, 13, 19, 215), 7.0f * g_scale);
+            d->AddText(g_font_bold ? g_font_bold : g_font, px, ImVec2(x0 + pad, y + pad * 0.5f), on_left ? pn_ui::kText : pn_ui::kAccent, t);
+        };
+        tag(T("ANTES", "BEFORE"), true);
+        tag(T("DEPOIS", "AFTER"), false);
+    }
+    const float bw = std::min(w * 0.94f, 860.0f * g_scale);
+    ImGui::SetNextWindowPos(ImVec2(w * 0.5f, h - 22.0f * g_scale), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+    ImGui::SetNextWindowSize(ImVec2(bw, 0), ImGuiCond_Always);
+    ImGui::Begin("##comparar", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav);
+    int next = -1;
+    const auto step = [&](int by) { int i = g_cmp.item; do i = (i + by + kItems) % kItems; while (i == kHd && !g_hd_available); next = i; };
+    ImGui::BeginDisabled(!ready);
+    if (pn_ui::button("<", Kind::normal, ImVec2(44.0f * g_scale, 0))) step(-1);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(230.0f * g_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f * g_scale, 8.0f * g_scale));
+    if (ImGui::BeginCombo("##item", T(pt[g_cmp.item], en[g_cmp.item]))) {
+        for (int i = 0; i < kItems; ++i) if ((i != kHd || g_hd_available) && ImGui::Selectable(T(pt[i], en[i]), i == g_cmp.item)) next = i;
+        ImGui::EndCombo();
+    }
+    ImGui::PopStyleVar();
+    ImGui::SameLine();
+    if (pn_ui::button(">", Kind::normal, ImVec2(44.0f * g_scale, 0))) step(1);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("%s", ready ? (pn_controle::any() ? T("Direcional move a linha. L1 / R1 trocam", "D-pad moves the line. L1 / R1 switch") : T("Arraste a linha ou use as setas", "Drag the line or use the arrows")) : T("Preparando a comparação...", "Preparing the comparison..."));
+    const float back = 116.0f * g_scale;
+    ImGui::SameLine(ImGui::GetWindowWidth() - back - ImGui::GetStyle().WindowPadding.x);
+    const bool leave = pn_ui::button(T("Voltar", "Back"), Kind::primary, ImVec2(back, 0));
+    if (ready && (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || ImGui::IsKeyPressed(ImGuiKey_PageDown, false))) step(1);
+    if (ready && (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_PageUp, false))) step(-1);
+    ImGui::End();
+    if (next >= 0 && next != g_cmp.item) compare_start(next);
+    if (leave || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceLeft, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false)) compare_stop();
+}
+
 void page_graphics() {
     if (!g_launcher && (g_cfg.scale != g_start_scale || g_cfg.hz60 != g_start_hz60 || g_cfg.pack != g_start_pack)) {
         pn_ui::begin_card("reinicio");
         {
-            Row r(T("Há mudanças esperando o jogo reiniciar", "Some changes need a restart"), T("Salve no memory card antes", "Save to the memory card first"), 0.36f);
+            Row r(T("Há mudanças esperando o jogo reiniciar", "Some changes need a restart"), T("Você volta para este mesmo ponto", "You return to this same point"), 0.36f);
             if (pn_ui::button(T("Reiniciar agora", "Restart now"), Kind::primary, ImVec2(-FLT_MIN, 0))) ImGui::OpenPopup("###reiniciar");
-            if (confirm("reiniciar", T("Reiniciar o jogo?", "Restart the game?"), T("O que não foi salvo no memory card do jogo será perdido.", "Anything not saved to the game's memory card will be lost."), T("Reiniciar", "Restart"))) quit_program(true);
+            if (confirm("reiniciar", T("Reiniciar o jogo?", "Restart the game?"), T("O jogo fecha, abre de novo e volta para este mesmo ponto. Leva alguns segundos.", "The game closes, opens again and returns to this same point. It takes a few seconds."), T("Reiniciar", "Restart"))) restart_here();
         }
         pn_ui::end_card();
     }
+    pn_ui::begin_card("qualidade", T("Qualidade", "Quality"));
+    quality_row();
+    if (!g_launcher && !pn_heroes::active()) {
+        Row r(T("Antes e depois", "Before and after"), T("Mostra o jogo com e sem cada opção, lado a lado", "Shows the game with and without each option, side by side"), 0.36f);
+        if (pn_ui::button(T("Comparar", "Compare"), Kind::normal, ImVec2(-FLT_MIN, 0))) compare_start(kAll);
+    }
+    pn_ui::end_card();
+
     pn_ui::begin_card("nitidez", T("Nitidez", "Sharpness"));
     {
         SDL_DisplayMode dm{};
@@ -1039,9 +1495,46 @@ void page_graphics() {
     }
     { Row r(T("Redução de alta qualidade", "High-quality downscale"), T("Bordas mais lisas em 3x, 4x e 5x", "Smoother edges at 3x, 4x and 5x")); if (pn_ui::toggle("reducao", &g_cfg.fine_downscale)) apply_edge_aa(); }
     {
+        Row r(T("Chão e paredes nítidos", "Sharp floors and walls"), T("Texturas vistas de longe, sem borrar nem tremer", "Textures seen from afar, without blur or shimmer"));
+        if (pn_ui::toggle("chao", &g_cfg.aniso)) { ps2::gs::gpu::set_aniso(g_cfg.aniso); g_step = 6; }
+    }
+    { Row r(T("Vídeos mais nítidos", "Sharper videos"), T("Abertura e cenas em vídeo do disco", "The opening and the disc's video scenes")); if (pn_ui::toggle("videos", &g_cfg.video_sharp)) apply_look(g_cfg); }
+    {
         Row r(T("Sombras definidas", "Sharp shadows"), T("Desligado: borradas, como no PS2", "Off: blurry, same as PS2"));
         if (pn_ui::toggle("sombras", &g_cfg.sharp_shadows)) { ps2::gs::gpu::set_sharp_shadows(g_cfg.sharp_shadows); g_step = 6; }
     }
+    pn_ui::end_card();
+
+    pn_ui::begin_card("visual", T("Visual melhorado", "Enhanced visuals"));
+    pn_ui::note(T("Só muda a cena. Barras de vida e textos ficam como são. Tudo pode ser desligado.", "Only the scene changes. Health bars and text stay the same. Everything can be turned off."));
+    {
+        bool all = g_cfg.glow || g_cfg.corner || g_cfg.rim;
+        Row r(T("Ligar tudo", "Turn everything on"), T("Brilho, sombra e luz na medida sugerida", "Glow, shadow and light at the suggested level"));
+        if (pn_ui::toggle("visual", &all)) { g_cfg.glow = all ? 60 : 0; g_cfg.corner = all ? 45 : 0; g_cfg.rim = all ? 60 : 0; apply_picture(g_cfg); g_step = 6; }
+    }
+    const auto strength = [](const char *name, const char *help, const char *id, int *v) {
+        Row r(name, help, 0.5f);
+        if (ImGui::SliderInt(id, v, 0, 100, *v ? "%d%%" : T("desligado", "off"))) { apply_picture(g_cfg); g_step = 6; }
+    };
+    strength(T("Brilho dos golpes", "Attack glow"), T("Chakra, fogo, raios e Rasengan", "Chakra, fire, lightning and Rasengan"), "##glow", &g_cfg.glow);
+    strength(T("Sombra nos cantos", "Corner shadows"), T("Dá profundidade ao cenário", "Gives the scenery depth"), "##canto", &g_cfg.corner);
+    strength(T("Luz de contorno", "Rim light"), T("Destaca os personagens do fundo. Em teste", "Lifts characters off the background. Experimental"), "##luz", &g_cfg.rim);
+    pn_ui::end_card();
+
+    pn_ui::begin_card("cores", T("Cores", "Colors"));
+    {
+        Row r(T("Estilo", "Style"), nullptr, 0.5f);
+        static constexpr int look[3][4] = {{0, 0, 0, 0}, {0, 8, 12, 0}, {-2, 14, -8, 10}};  // original, vivo, cinema
+        int i = -1;
+        for (int k = 0; k < 3; ++k) if (g_cfg.brightness == look[k][0] && g_cfg.contrast == look[k][1] && g_cfg.saturation == look[k][2] && g_cfg.warmth == look[k][3]) i = k;
+        const char *names[] = {"Original", T("Vivo", "Vivid"), T("Cinema", "Cinema")};
+        if (pn_ui::segments("estilo", &i, names, 3)) { g_cfg.brightness = look[i][0]; g_cfg.contrast = look[i][1]; g_cfg.saturation = look[i][2]; g_cfg.warmth = look[i][3]; apply_look(g_cfg); }
+    }
+    const auto slide = [](const char *name, const char *id, int *v) { Row r(name, nullptr, 0.5f); if (ImGui::SliderInt(id, v, -50, 50, *v ? "%+d" : "0")) apply_look(g_cfg); };
+    slide(T("Brilho", "Brightness"), "##cb", &g_cfg.brightness);
+    slide(T("Contraste", "Contrast"), "##cc", &g_cfg.contrast);
+    slide(T("Saturação", "Saturation"), "##cs", &g_cfg.saturation);
+    slide(T("Temperatura", "Warmth"), "##ct", &g_cfg.warmth);
     pn_ui::end_card();
 
     pn_ui::begin_card("formato", T("Formato e estilo", "Shape and style"));
@@ -1078,7 +1571,19 @@ void page_graphics() {
     }
     pn_ui::end_card();
 
-    pn_ui::begin_card("idioma", T("Idioma", "Language"));
+    pn_ui::begin_card("idioma", T("Menu e idioma", "Menu and language"));
+    {
+        Row r(T("Cor do menu", "Menu color"), nullptr, 0.5f);
+        const pn_ui::Theme &now = pn_ui::kThemes[g_cfg.theme];
+        if (ImGui::BeginCombo("##tema", T(now.pt, now.en))) {
+            for (int i = 0; i < pn_ui::kThemeCount; ++i) {
+                const ImVec2 at = ImGui::GetCursorScreenPos();
+                if (ImGui::Selectable((std::string("     ") + T(pn_ui::kThemes[i].pt, pn_ui::kThemes[i].en)).c_str(), i == g_cfg.theme)) g_theme_wanted = g_cfg.theme = i;
+                ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(at.x + 9.0f * g_scale, at.y + ImGui::GetTextLineHeight() * 0.5f), 6.0f * g_scale, pn_ui::kThemes[i].accent);
+            }
+            ImGui::EndCombo();
+        }
+    }
     portuguese_toggle();
     {
         Row r("Menu", nullptr, 0.5f);
@@ -1280,10 +1785,12 @@ void page_about() {
     pn_ui::text(T("Porte de fã, gratuito, feito para quem tem o próprio jogo. Nenhum arquivo do jogo vem junto. Naruto Shippuden e os jogos Ultimate Ninja pertencem aos seus donos; este projeto não tem ligação com eles.",
                   "A free fan port for people who own the games. No game files are included. Naruto Shippuden and the Ultimate Ninja games belong to their owners; this project is not affiliated with them."), 16.0f, pn_ui::kText);
     pn_ui::note(T("Versão " AMATERASU_VERSAO, "Version " AMATERASU_VERSAO));
+    { Row r(T("Avisar quando sair uma versão nova", "Tell me when a new version is out"), T("Pergunta ao GitHub ao abrir o jogo; não envia nada seu", "Asks GitHub when the game opens; sends nothing about you")); pn_ui::toggle("novidade", &g_cfg.news); }
+    if (pn_rede::discord_possible()) { Row r(T("Mostrar no Discord", "Show on Discord"), T("Seus amigos veem que você está jogando", "Your friends see that you are playing")); pn_ui::toggle("discord", &g_cfg.discord); }
     pn_ui::end_card();
     pn_ui::begin_card("teclas", T("Teclas", "Keys"));
-    pn_ui::note(T("F1 ou Esc  -  este menu (no controle: botão PS ou Guide)\nF4  -  texturas HD do UN5\nF5 e F8  -  salvar e carregar o ponto\nF9  -  foto da tela, na pasta capturas\nF11  -  janela ou tela cheia",
-                  "F1 or Esc  -  this menu (controller: PS or Guide button)\nF4  -  UN5 HD textures\nF5 and F8  -  save and load state\nF9  -  screenshot, in the \"capturas\" folder\nF11  -  window or fullscreen"));
+    pn_ui::note(T("F1 ou Esc  -  este menu (no controle: L3 + R3 juntos, botão PS ou Guide)\nF4  -  texturas HD do UN5\nF5 e F8  -  salvar e carregar o ponto\nF9  -  foto da tela, na pasta capturas\nF11  -  janela ou tela cheia\nNo controle, dentro do menu: L3 liga as texturas HD, R3 mostra os quadros, Select tira a foto",
+                  "F1 or Esc  -  this menu (controller: L3 + R3 together, PS or Guide button)\nF4  -  UN5 HD textures\nF5 and F8  -  save and load state\nF9  -  screenshot, in the \"capturas\" folder\nF11  -  window or fullscreen\nOn a controller, inside the menu: L3 toggles HD textures, R3 shows the frame rate, Select takes the screenshot"));
     if (!g_launcher && pn_ui::button(T("Tirar foto (F9)", "Take a screenshot (F9)"))) mark_problem();
     pn_ui::end_card();
     pn_ui::begin_card("creditos", T("Créditos", "Credits"));
@@ -1299,6 +1806,7 @@ const PageInfo kInfo[kPages] = {
     {pn_ui::Icon::home, "Início", "Home", "", ""},
     {pn_ui::Icon::scroll, "Expansão Heroes 3", "Heroes 3 expansion", "", ""},
     {pn_ui::Icon::picture, "Gráficos", "Graphics", "Imagem do Ultimate Ninja 5", "Ultimate Ninja 5 picture"},
+    {pn_ui::Icon::gauge, "Desempenho", "Performance", "Como o jogo está rodando neste PC", "How the game is running on this PC"},
     {pn_ui::Icon::screen, "Tela", "Display", "Vale para o UN5 e para a expansão", "For UN5 and the expansion"},
     {pn_ui::Icon::sound, "Áudio", "Audio", "", ""},
     {pn_ui::Icon::pad, "Controles", "Controls", "Os mesmos botões valem para o UN5 e para a expansão", "The same buttons work in UN5 and in the expansion"},
@@ -1311,8 +1819,8 @@ bool side_item(int p) {
     using namespace pn_ui;
     const float h = 42.0f * g_scale, w = ImGui::GetContentRegionAvail().x;
     ImGui::PushID(p);
-    if (g_focus == p) { ImGui::SetKeyboardFocusHere(); g_focus = -1; }
     const bool pressed = ImGui::InvisibleButton("pagina", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
+    if (g_focus == p) { pn_ui::focus_last(); g_focus = -1; }
     if (g_page == p && ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
     static int focused = -1;
     bool pick = pressed;
@@ -1321,7 +1829,7 @@ bool side_item(int p) {
     const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
     ImDrawList *d = ImGui::GetWindowDrawList();
     const bool sel = g_page == p, hot = ImGui::IsItemHovered();
-    if (sel || hot) d->AddRectFilled(a, b, ImGui::GetColorU32(sel ? IM_COL32(255, 138, 38, 34) : IM_COL32(255, 255, 255, 12)), 9.0f * g_scale);
+    if (sel || hot) d->AddRectFilled(a, b, ImGui::GetColorU32(sel ? ((pn_ui::kAccent & 0x00FFFFFFu) | (34u << 24)) : IM_COL32(255, 255, 255, 12)), 9.0f * g_scale);
     if (sel) d->AddRectFilled(ImVec2(a.x, a.y + h * 0.25f), ImVec2(a.x + 3.5f * g_scale, b.y - h * 0.25f), ImGui::GetColorU32(kAccent), 2.0f * g_scale);
     const ImU32 col = ImGui::GetColorU32(sel ? kAccent : hot ? kText : IM_COL32(186, 191, 205, 255));
     icon(d, kInfo[p].icon, ImVec2(a.x + 24.0f * g_scale, (a.y + b.y) * 0.5f), 8.5f * g_scale, col);
@@ -1342,12 +1850,31 @@ void draw_menu(float w, float h) {
     ImGui::SetNextWindowSize(size, ImGuiCond_Always);
     ImGui::Begin("##configuracoes", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar();
-    const bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), free = !popup && g_capture == Capture::none && !ImGui::IsAnyItemActive();
+    const bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), busy = popup || g_capture != Capture::none || ImGui::IsAnyItemActive();
+    static bool was_busy = false;  // o mesmo toque que fecha uma lista ou solta um controle deslizante nao vale tambem para o menu
+    const bool free = !busy && !was_busy;
+    was_busy = busy;
 
     // L1 / R1 (ou Page Up / Page Down) trocam de pagina
     int step = 0;
     if (free && (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || ImGui::IsKeyPressed(ImGuiKey_PageDown, false))) step = 1;
     if (free && (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_PageUp, false))) step = -1;
+    if (static Uint32 seen = 0; seen != g_opened_at) {  // aberto pelo controle: ja comeca com o destaque na pagina atual
+        seen = g_opened_at;
+        if (pn_controle::any()) { g_focus = g_page; ImGui::SetNavCursorVisible(true); }
+    }
+    // os outros botoes do controle
+    const auto tap = [&](ImGuiKey k) { return free && ImGui::IsKeyPressed(k, false); };
+    if (tap(ImGuiKey_GamepadFaceUp)) g_page_wanted = g_focus = kHome;
+    if (tap(ImGuiKey_GamepadFaceLeft) && !g_launcher && !pn_heroes::active()) compare_start(kAll);
+    if (tap(ImGuiKey_GamepadBack) && !g_launcher) mark_problem();
+    static Uint32 opened = 0;
+    static bool loose = false;  // L3 + R3 abriram o menu: so valem como atalho depois de soltar os dois
+    if (opened != g_opened_at) opened = g_opened_at, loose = false;
+    if (!ImGui::IsKeyDown(ImGuiKey_GamepadL3) && !ImGui::IsKeyDown(ImGuiKey_GamepadR3)) loose = true;
+    if (loose && tap(ImGuiKey_GamepadL3)) toggle_hd();
+    if (loose && tap(ImGuiKey_GamepadR3)) { g_cfg.show_fps = !g_cfg.show_fps; toast(g_cfg.show_fps ? T("Quadros por segundo: ligado", "Frames per second: on") : T("Quadros por segundo: desligado", "Frames per second: off")); }
+    if (tap(ImGuiKey_GamepadStart)) { if (g_launcher) g_play = true; else toggle(); }
     if (step) { int p = g_page; do p = (p + step + kPages) % kPages; while (!page_visible(p)); g_page_wanted = g_focus = p; }
 
     // ---- lateral
@@ -1365,7 +1892,25 @@ void draw_menu(float w, float h) {
     pn_ui::text("Naruto UN5", 14.0f, pn_ui::kDim);
     ImGui::Unindent(8.0f * g_scale);
     ImGui::Dummy(ImVec2(0, 10.0f * g_scale));
-    for (int p = 0; p < kPages; ++p) if (page_visible(p) && side_item(p)) g_page_wanted = p;
+    // Com o destaque dentro da pagina, subir e descer ficam nela. Bola / B ou a seta para a esquerda voltam para ca
+    const bool inside = !ImGui::IsWindowFocused() && ImGui::GetIO().NavVisible && g_focus < 0;
+    static unsigned left_from = 0;  // esquerda sem nada para la: volta para a lista de paginas
+    if (left_from && inside && left_from == pn_ui::focused()) g_focus = g_page;
+    left_from = inside && free && (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, false)) ? pn_ui::focused() : 0;
+    bool close = free && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);  // Bola / B: sai da pagina; na lista, volta ao jogo
+    if (close && inside) g_focus = g_page, close = false;
+    for (int p = 0; p < kPages; ++p) {
+        if (!page_visible(p)) continue;
+        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, g_enter || (inside && p != g_focus));
+        const bool picked = side_item(p);
+        ImGui::PopItemFlag();
+        if (picked) {
+            if (p == g_page && !g_enter && ImGui::IsItemFocused() && ImGui::GetIO().NavVisible && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false) || ImGui::IsKeyPressed(ImGuiKey_Enter, false))) g_enter = 5;  // X / A na pagina ja aberta: entra nela
+            g_page_wanted = p;
+        }
+    }
+    if (!g_enter && !popup && ImGui::IsWindowFocused() && ImGui::GetIO().NavVisible && (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, false))) g_enter = 5;
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, inside || g_enter);
     const float bh = ImGui::GetFontSize() + 16.0f * g_scale, sp = 6.0f * g_scale;
     ImGui::SetCursorPosY(size.y - 18.0f * g_scale - bh * 2 - sp);
     if (g_launcher) { if (pn_ui::button(T("Jogar agora", "Play now"), Kind::primary, ImVec2(-FLT_MIN, bh))) g_play = true; }
@@ -1374,6 +1919,7 @@ void draw_menu(float w, float h) {
     if (pn_ui::button(g_launcher ? T("Sair", "Quit") : T("Sair do jogo", "Quit game"), Kind::quiet, ImVec2(-FLT_MIN, bh))) { if (g_launcher) quit_program(false); else g_confirm_quit = true; }
     if (g_confirm_quit) { ImGui::OpenPopup("###sair"); g_confirm_quit = false; }
     if (confirm("sair", T("Sair do jogo?", "Quit the game?"), T("O que não foi salvo no memory card do UN5 será perdido. A expansão guarda o ponto sozinha.", "Anything not saved to UN5's memory card will be lost. The expansion keeps its point by itself."), T("Sair", "Quit"))) quit_program(false);
+    ImGui::PopItemFlag();
     ImGui::EndChild();
     ImGui::SameLine(0, 0);
 
@@ -1387,11 +1933,28 @@ void draw_menu(float w, float h) {
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
     const PageInfo &info = kInfo[g_page];
+    if (g_enter) {  // passa por um ponto invisivel no alto da pagina e desce para o primeiro item
+        if (g_enter == 5) ImGui::SetScrollY(0);
+        const ImVec2 here = ImGui::GetCursorPos();
+        ImGui::InvisibleButton("##entrada", ImVec2(40.0f * g_scale, 1.0f), ImGuiButtonFlags_EnableNav);
+        if (g_enter == 5) pn_ui::focus_last();
+        ImGui::SetCursorPos(here);
+        if (g_enter == 3) ImGui::GetIO().AddKeyEvent(ImGuiKey_DownArrow, true);
+        if (g_enter == 1) ImGui::GetIO().AddKeyEvent(ImGuiKey_DownArrow, false);
+        --g_enter;
+    }
+    if (!popup) {  // analogico direito rola; L2 e R2 pulam quase uma tela
+        float move = pn_controle::axis(SDL_CONTROLLER_AXIS_RIGHTY) * 1100.0f * g_scale * ImGui::GetIO().DeltaTime;
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadR2)) move += ImGui::GetWindowHeight() * 0.7f;
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadL2)) move -= ImGui::GetWindowHeight() * 0.7f;
+        if (move != 0.0f) ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() + move, 0.0f, ImGui::GetScrollMaxY()));
+    }
     pn_ui::page_title(g_page == kHome ? T("Bem-vindo de volta", "Welcome back") : T(info.pt, info.en), T(info.pt_sub, info.en_sub));
     switch (g_page) {
     case kHome: page_home(); break;
     case kHeroes: pn_heroes::tab(g_launcher); break;
     case kGraphics: page_graphics(); break;
+    case kPerformance: page_performance(); break;
     case kDisplay: page_display(); break;
     case kAudio: page_audio(); break;
     case kControls: page_controls(); break;
@@ -1403,13 +1966,36 @@ void draw_menu(float w, float h) {
     // ---- rodape
     const ImVec2 at(ImGui::GetWindowPos().x + side + 26.0f * g_scale, ImGui::GetWindowPos().y + size.y - foot + 8.0f * g_scale);
     ImDrawList *d = ImGui::GetWindowDrawList();
-    const char *keys = T("F1  fechar      L1 / R1  mudar de página      F9  foto da tela", "F1  close      L1 / R1  change page      F9  screenshot");
-    d->AddText(g_font, 13.0f * g_scale, at, ImGui::GetColorU32(pn_ui::kDim), keys);
+    std::string keys = T("F1  fechar      Page Up / Page Down  mudar de página      F9  foto da tela", "F1  close      Page Up / Page Down  change page      F9  screenshot");
+    if (pn_controle::any()) {
+        const bool ps = playstation_names();
+        const auto add = [&](const char *sony, const char *other, const char *what) { keys += std::string(ps ? sony : other) + "  " + what + "      "; };
+        keys.clear();
+        add("X", "A", T("escolher", "select"));
+        add(T("Bola", "Circle"), "B", T("voltar", "back"));
+        add(T("Quadrado", "Square"), "X", T("comparar", "compare"));
+        add(T("Triângulo", "Triangle"), "Y", T("início", "home"));
+        add("L1 R1", "LB RB", T("página", "page"));
+        add("L2 R2", "LT RT", T("rolar", "scroll"));
+        add("Options", "Menu", T("jogar", "play"));
+    }
+    d->AddText(g_font, 13.0f * g_scale, at, ImGui::GetColorU32(pn_ui::kDim), keys.c_str());
     const ImVec2 v = g_font->CalcTextSizeA(13.0f * g_scale, 9999.0f, 0.0f, AMATERASU_VERSAO);
     d->AddText(g_font, 13.0f * g_scale, ImVec2(ImGui::GetWindowPos().x + size.x - 26.0f * g_scale - v.x, at.y), ImGui::GetColorU32(pn_ui::kDim), AMATERASU_VERSAO);
 
-    // Bola / B fora de qualquer item ativo: volta ao jogo
-    if (free && !g_launcher && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) toggle();
+    // fim da historia do UN5: ela continua no Heroes 3
+    if (g_invite) { g_invite = false; ImGui::OpenPopup("###convite"); }
+    if (confirm("convite", T("A história continua", "The story goes on"),
+                pn_heroes::ready() ? T("Você terminou a história do Ultimate Ninja 5. Ela segue no Ultimate Ninja Heroes 3: Hidan e Kakuzu, a Aldeia da Lua e o caminho do Sasuke até o Itachi.\n\nQuer continuar agora? O UN5 fica guardado aqui, e você pode abrir a expansão depois pelo F1.",
+                                       "You finished Ultimate Ninja 5's story. It goes on in Ultimate Ninja Heroes 3: Hidan and Kakuzu, the Hidden Moon Village and Sasuke's road to Itachi.\n\nContinue now? UN5 stays right here, and you can open the expansion later from F1.")
+                                   : T("Você terminou a história do Ultimate Ninja 5. Ela segue no Ultimate Ninja Heroes 3, com a sua própria cópia de PSP.\n\nQuer ver como preparar a expansão?",
+                                       "You finished Ultimate Ninja 5's story. It goes on in Ultimate Ninja Heroes 3, using your own PSP copy.\n\nWant to see how to set up the expansion?"),
+                pn_heroes::ready() ? T("Continuar a história", "Continue the story") : T("Ver como", "Show me"), T("Agora não", "Not now"))) {
+        if (pn_heroes::ready()) pn_heroes::open(pn_heroes::has_saved());
+        else g_page_wanted = kHeroes;
+    }
+
+    if (close && !g_launcher) toggle();
     ImGui::End();
     ImGui::PopStyleVar();
 }
@@ -1464,10 +2050,13 @@ void overlay_draw(WGPUDevice device, WGPUQueue, WGPUTextureFormat format, WGPURe
     }
     ImGui_ImplWGPU_NewFrame();
     ImGui_ImplSDL2_NewFrame();
+    pn_controle::stick_moves(g_open.load() && g_capture == Capture::none);
     ImGui::NewFrame();
     pn_capitulo::draw(static_cast<float>(width), static_cast<float>(height), g_font, g_font_bold, g_scale);
     pn_heroes::draw(static_cast<float>(width), static_cast<float>(height));
-    if (g_open.load()) draw_menu(static_cast<float>(width), static_cast<float>(height));
+    if (g_theme_wanted >= 0) { pn_ui::set_theme(g_theme_wanted); g_theme_wanted = -1; }
+    if (g_open.load() && g_cmp.on) draw_compare(static_cast<float>(width), static_cast<float>(height));
+    else if (g_open.load()) draw_menu(static_cast<float>(width), static_cast<float>(height));
     if (g_open.load() && !g_launcher && !ImGui::IsAnyItemActive()) save();  // grava assim que a opcao muda
     draw_corner(static_cast<float>(width));
     ImGui::Render();
@@ -1484,7 +2073,16 @@ void attach_gpu(SDL_Window *window) {
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    pn_ui::base_style();
+    pn_ui::set_theme(g_cfg.theme);
+    if (std::getenv("PN_AUTO")) {  // primeira vez neste PC
+        const ps2::gs::gpu::Card card = ps2::gs::gpu::card();
+        preset(g_cfg, card.integrated || card.software ? 0 : 2);
+        g_cfg.scale = g_start_scale = static_cast<int>(card.scale);
+        g_cfg.auto_tune = true;
+        apply_picture(g_cfg);
+        save();
+        std::fprintf(stderr, "[pn] qualidade escolhida pela placa: %s, %dx\n", card.integrated || card.software ? "leve" : "maximo", g_cfg.scale);
+    }
     const char *windir = std::getenv("WINDIR");
     const std::string fonts = std::string(windir ? windir : "C:\\Windows") + "\\Fonts\\";
     std::error_code ec;
@@ -1495,6 +2093,8 @@ void attach_gpu(SDL_Window *window) {
     pn_ui::font = g_font;
     pn_ui::bold = g_font_bold;
     if (!ImGui_ImplSDL2_InitForOther(window)) return;
+    ImGui_ImplSDL2_SetGamepadMode(ImGui_ImplSDL2_GamepadMode_AutoAll);  // qualquer controle ligado mexe no menu
+    pn_ui::plain_navigation();
     g_imgui = true;
     pn_capitulo::english = english;
     pn_capitulo::volume = [] { return g_cfg.mute ? 0.0f : static_cast<float>(g_cfg.volume) / 100.0f; };
@@ -1514,7 +2114,7 @@ void attach_gpu(SDL_Window *window) {
     };
     ps2::gs::gpu::set_overlay(overlay_wants, overlay_draw);
     apply_vsync();
-    toast(T("F1: configurações (gráficos, tela, áudio, controles)", "F1: settings (graphics, display, audio, controls)"), 7000);
+    toast(pn_controle::any() ? T("F1 ou L3 + R3: configurações e expansão da história", "F1 or L3 + R3: settings and story expansion") : T("F1: configurações e expansão da história", "F1: settings and story expansion"), 7000);
 }
 
 bool process_event(const SDL_Event &e) {
@@ -1543,6 +2143,7 @@ bool process_event(const SDL_Event &e) {
     }
     if (e.type == SDL_KEYDOWN && !e.key.repeat) {
         const SDL_Scancode sc = e.key.keysym.scancode;
+        if (g_cmp.on && (sc == SDL_SCANCODE_F1 || sc == SDL_SCANCODE_ESCAPE)) { compare_stop(); return true; }
         if (sc == SDL_SCANCODE_F1 || (sc == SDL_SCANCODE_ESCAPE && !(g_open && ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup)))) {
             if (g_imgui) toggle();
             return true;
@@ -1552,9 +2153,7 @@ bool process_event(const SDL_Event &e) {
             return true;
         }
         if (sc == SDL_SCANCODE_F4 && g_hd_available) {
-            g_cfg.hd = !g_cfg.hd;
-            pn_hd::set_live(g_cfg.hd);
-            toast(g_cfg.hd ? T("Texturas HD: ligadas", "HD textures: on") : T("Texturas HD: desligadas", "HD textures: off"));
+            toggle_hd();
             save();
             return true;
         }
@@ -1565,10 +2164,21 @@ bool process_event(const SDL_Event &e) {
             return true;
         }
     }
-    if (e.type == SDL_CONTROLLERBUTTONDOWN && (e.cbutton.button == SDL_CONTROLLER_BUTTON_GUIDE || e.cbutton.button == SDL_CONTROLLER_BUTTON_TOUCHPAD)) {
-        if (g_imgui) toggle();
-        return true;
+    if (e.type == SDL_CONTROLLERBUTTONDOWN) {
+        const auto b = e.cbutton.button;
+        bool open = b == SDL_CONTROLLER_BUTTON_GUIDE || b == SDL_CONTROLLER_BUTTON_TOUCHPAD;
+        // L3 e R3 juntos abrem o menu em qualquer controle (o botao do meio costuma ser do Windows ou do Steam)
+        if (!g_open.load() && (b == SDL_CONTROLLER_BUTTON_LEFTSTICK || b == SDL_CONTROLLER_BUTTON_RIGHTSTICK))
+            if (SDL_GameController *pad = SDL_GameControllerFromInstanceID(e.cbutton.which))
+                open = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_LEFTSTICK) && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_RIGHTSTICK);
+        if (open) {
+            if (g_cmp.on) compare_stop();
+            else if (g_imgui) toggle();
+            return true;
+        }
     }
+    // controle ligado ou desligado com o menu fechado: o menu tambem precisa saber
+    if (g_imgui && !g_open.load() && (e.type == SDL_CONTROLLERDEVICEADDED || e.type == SDL_CONTROLLERDEVICEREMOVED)) ImGui_ImplSDL2_ProcessEvent(&e);
     if (!g_imgui) return false;
     if (!g_open.load() && pn_capitulo::scene()) {
         std::uint16_t bits = 0;
