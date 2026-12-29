@@ -2,6 +2,7 @@
 
 #include "gs/gif.hpp"
 #include "gs/queue.hpp"
+#include "pn_modelo.hpp"
 #include "vu_jit_web.hpp"
 #include "hw.hpp"
 #include "ps2/fpu.hpp"
@@ -516,6 +517,7 @@ void xgkick(Unit &u, std::uint32_t address) {
             std::memcpy(buffer + count * 16, qword(u, q), 16);
         done = eop;
     }
+    if (u.data == g_vu1_mem && pn_modelo::kick(g_vu1_mem, address)) return;  // [Projeto N] personagem com mais triangulos
     gif::transfer(1, buffer, count);
 }
 
@@ -1021,8 +1023,10 @@ void run_entry(int unit, std::uint32_t pc) {
                 if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
                 return;
             }
+            pn_modelo::begin(g_entries[(pc & 16383u) >> 3].key, pc & 16383u, g_vu1_mem, g_top[1]);  // [Projeto N]
             if (jit && jit != fn && ++sampled % 32 == 0) check_jit(fn, jit);
             else fn(g_vu1, g_vu1_mem);
+            pn_modelo::end();
             return;
         }
     }

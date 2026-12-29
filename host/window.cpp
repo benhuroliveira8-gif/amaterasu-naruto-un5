@@ -1,10 +1,14 @@
+#include "ps2/pn_fundo.hpp"
 #include "window.hpp"
 #include "pn_controle.hpp"
 #include "pn_menu.hpp"
+#include "pn_trovao.hpp"
 #include "pn_capitulo.hpp"
 #include "pn_heroes.hpp"
 #include "pn_dialogo.hpp"
 #include "pn_ritmo.hpp"
+#include "ps2/pn_clima.hpp"
+#include "../runtime/src/gs/gpu/pn_visual.hpp"
 #include "pn_desempenho.hpp"
 
 namespace pn_hd { void toggle_live(); bool live(); }  // [Projeto N] texturas HD (runtime/src/gs/pn_texhash.cpp)
@@ -242,6 +246,7 @@ pn_ritmo::Clock &game_clock();
     pn_heroes::shutdown();
     if (pn_menu::restart_wanted() && pn_menu::on_restart) pn_menu::on_restart();
     std::fflush(nullptr);
+    pn_fundo::wait();  // um F9 ainda gravando
     std::_Exit(code);
 }
 
@@ -410,12 +415,13 @@ void show_speed() {
                   static_cast<unsigned long long>(ps2::frame_count()),
                   static_cast<double>(frames) / seconds, (cpu - cpu_start) / seconds * 100.0, (gpu - gpu_start) / (seconds * 10.0),
                   (emu - emu_start) / (seconds * 10.0), (vu - vu_start) / (seconds * 10.0), (gs - gs_start) / (seconds * 10.0), resident_mb(), queued);
+    const double on_screen = ps2::gs::gpu::smooth_hz() > 0 && pn_desempenho::screen_fps() > 0.0 ? pn_desempenho::screen_fps() : static_cast<double>(frames) / seconds;
     if (!g_pn_stats) {
         const bool en = pn_menu::in_english();
         if (std::getenv("PN_TEX_HD"))
-            std::snprintf(title, sizeof title, "Projeto Amaterasu Naruto UN5  -  %.0f fps  -  %s %s (F4)  (F3: %s, F11: %s)", static_cast<double>(frames) / seconds,
+            std::snprintf(title, sizeof title, "Projeto Amaterasu Naruto UN5  -  %.0f fps  -  %s %s (F4)  (F3: %s, F11: %s)", on_screen,
                           en ? "HD textures" : "texturas HD", ::pn_hd::live() ? (en ? "on" : "ligadas") : (en ? "off" : "desligadas"), en ? "details" : "detalhes", en ? "fullscreen" : "tela cheia");
-        else std::snprintf(title, sizeof title, "Projeto Amaterasu Naruto UN5  -  %.0f fps  (F3: %s, F11: %s)", static_cast<double>(frames) / seconds, en ? "details" : "detalhes", en ? "fullscreen" : "tela cheia");
+        else std::snprintf(title, sizeof title, "Projeto Amaterasu Naruto UN5  -  %.0f fps  (F3: %s, F11: %s)", on_screen, en ? "details" : "detalhes", en ? "fullscreen" : "tela cheia");
     }
     if (g_pn_stats && interpreted > interpreted_start) {
         const std::size_t used = std::strlen(title);
@@ -436,6 +442,28 @@ void show_speed() {
     gpu_start = gpu;
 }
 
+// [Projeto N] 120/144 fps: mostra o quadro do meio que estiver na hora. Chamada tambem entre as fatias do trabalho da placa
+std::uint64_t g_between_due = 0;
+bool show_between() {
+    static bool inside = false;
+    if (inside || !ps2::gs::gpu::between_ready()) return false;
+    const std::uint64_t step = SDL_GetPerformanceFrequency() / static_cast<std::uint64_t>(std::max(30, ps2::gs::gpu::smooth_hz())), now = SDL_GetPerformanceCounter();
+    if (!g_between_due || now > g_between_due + step * 2 || g_between_due > now + step * 2) g_between_due = now;
+    if (now < g_between_due) return false;
+    if (!ps2::gs::gpu::between_room()) {  // a placa ainda nao terminou o anterior: pula este em vez de fazer fila
+        g_between_due += step;
+        pn_desempenho::between_late(99.0);
+        return false;
+    }
+    pn_desempenho::between_late(static_cast<double>(now - g_between_due) * 1000.0 / static_cast<double>(SDL_GetPerformanceFrequency()));
+    g_between_due += step;
+    inside = true;
+    ps2::gs::gpu::present_between();
+    inside = false;
+    pn_desempenho::shown();
+    return true;
+}
+
 void on_vblank() {
     show_speed();
     poll();
@@ -443,10 +471,47 @@ void on_vblank() {
     pace();
 }
 
+// [Projeto N] Som de chuva e trovao, feito aqui: ruido filtrado, sem gravacao nenhuma
+void weather_sound(std::int16_t *to, std::size_t frames) {
+    static std::uint32_t n = 0x12345678u;
+    static float low[2] = {}, soft[2] = {}, deep[2] = {}, drop[2] = {}, swell = 0.0f, level = 0.0f;
+    static unsigned heard = 0;
+    float distance = 0.0f;
+    const unsigned count = pn_clima::thunder(distance);
+    const float goal = pn_clima::rain_sound();
+    if (goal > 0.0f) pn_trovao::prepare();
+    if (count != heard) heard = count, pn_trovao::strike(distance);
+    if (goal <= 0.0f && level < 0.001f && !pn_trovao::sounding()) return;
+    const auto noise = [&] { n ^= n << 13; n ^= n >> 17; n ^= n << 5; return static_cast<float>(static_cast<std::int32_t>(n)) / 2147483648.0f; };
+    static std::vector<float> storm;
+    storm.assign(frames * 2, 0.0f);
+    const float before = level;
+    for (std::size_t i = 0; i < frames; ++i) {
+        level += (goal - level) * 0.00004f;
+        swell += 0.0000105f;
+        if (swell > 6.2831853f) swell -= 6.2831853f;
+        const float power = level * (0.84f + 0.10f * std::sin(swell * 3.0f) + 0.06f * std::sin(swell * 11.0f));
+        for (int c = 0; c < 2; ++c) {
+            const float white = noise();
+            if (noise() > 0.9994f) drop[c] = 0.3f + 0.7f * std::fabs(noise());  // pingos soltos, um lado de cada vez
+            drop[c] *= 0.985f;
+            low[c] += (white - low[c]) * 0.26f;
+            soft[c] += (white - soft[c]) * 0.022f;
+            deep[c] += (soft[c] - deep[c]) * 0.010f;
+            storm[i * 2 + static_cast<std::size_t>(c)] = ((low[c] - soft[c]) * 1450.0f + (soft[c] - deep[c]) * 2700.0f + (white - low[c]) * drop[c] * 520.0f) * power;
+        }
+    }
+    static std::vector<float> roar;
+    roar.assign(frames * 2, 0.0f);
+    pn_trovao::add(roar.data(), frames, 21000.0f * std::max({before, goal, 0.28f}));
+    for (std::size_t i = 0; i < frames * 2; ++i) to[i] = static_cast<std::int16_t>(std::clamp(static_cast<float>(to[i]) + storm[i] + roar[i], -32768.0f, 32767.0f));
+}
+
 void queue_audio(const std::int16_t *samples, std::size_t frames) {
     if (pn_menu::is_open() || pn_menu::fast_speed() > 1) return;  // [Projeto N]
     static thread_local std::vector<std::int16_t> scaled;  // [Projeto N] volume / mudo do menu
     scaled.assign(samples, samples + frames * 2);
+    weather_sound(scaled.data(), frames);
     pn_menu::scale_audio(scaled.data(), scaled.size());
     static pn_ritmo::Feed feed;
     feed.push(g_audio, scaled.data(), frames, 48000);
@@ -530,8 +595,11 @@ int run_window(const std::function<int()> &emulate) {
     ps2::start_render_thread();
     if (!std::getenv("PS2_NO_VU_THREAD")) {
         ps2::start_vu_thread();
-        std::thread(ps2::run_vu_thread).detach();
+        std::thread([] { SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH); ps2::run_vu_thread(); }).detach();
     }
+    pn_desempenho::prefer_speed();
+    SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);  // [Projeto N] esta thread desenha: passa na frente de quem abre texturas
+    ps2::gs::gpu::set_between_hook([] { show_between(); });
     std::atomic<bool> done{false};
     int result = 0;
     std::thread emulation([&] {
@@ -549,11 +617,23 @@ int run_window(const std::function<int()> &emulate) {
             std::fprintf(stderr, "[pn] o jogo nao terminou em 3 s: encerrando\n");
             leave(0);
         }
-        if (ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, 8.0) == ps2::Rendered::idle) {
+        int wait_ms = 4;
+        ps2::gs::gpu::hold_smooth(pn_menu::is_open() || pn_menu::paused() || pn_heroes::active() || pn_menu::fast_speed() > 1);
+        const bool smooth = g_gpu_present && ps2::gs::gpu::between_ready();
+        if (smooth) {
+            show_between();  // e segue: o jogo sempre anda um pouco entre dois quadros do meio
+            wait_ms = 1;
+            const std::uint64_t now = SDL_GetPerformanceCounter();
+            if (g_between_due > now && g_between_due - now < SDL_GetPerformanceFrequency() / 700) {  // falta muito pouco: nao comeca outro pedaco
+                pn_ritmo::sleep_until(g_between_due, nullptr);
+                show_between();
+            }
+        }
+        if (ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, smooth ? 1.5 : 8.0) == ps2::Rendered::idle) {
             if (pn_heroes::active() && g_gpu_present) {  // uma apresentacao por quadro do Heroes 3, na hora em que ele fica pronto
                 if (pn_heroes::wait_picture(pn_menu::is_open() ? 8u : 24u) || pn_menu::is_open()) pn_menu::draw_launcher();
             } else if (pn_menu::paused() && g_gpu_present) pn_menu::redraw_if_paused();  // [Projeto N] menu com o jogo parado
-            else ps2::wait_render_work(4);
+            else ps2::wait_render_work(wait_ms);
         }
     }
     emulation.join();

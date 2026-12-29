@@ -9,6 +9,9 @@ namespace pn_desempenho {
 
 // ---- medidas (uma vez por quadro / por segundo, enquanto o jogo roda)
 void frame(double ms, bool late);
+void between_late(double ms);  // quanto um quadro do meio saiu fora da hora
+void shown();              // um quadro foi para a tela (com quadros intermediarios)
+double screen_fps();       // quadros por segundo na tela; 0 = os mesmos do jogo
 struct Load { double fps = 0, gpu = 0, game = 0, geometry = 0, drawing = 0, memory_mb = 0; };  // 0 a 100, em % do tempo
 void second(const Load &l);
 
@@ -21,7 +24,9 @@ struct Summary {
 };
 Summary summary(double target);
 std::vector<float> history();      // ultimos 240 quadros, em ms
-std::string log_line();            // para o [ritmo] do log
+std::string log_line();
+
+void prefer_speed();     // Windows: sem economia de energia, um pouco na frente
 void reset();                      // esquece as medidas (mudou a qualidade)
 bool struggling(double target);    // pesado ha uns 15 segundos seguidos
 

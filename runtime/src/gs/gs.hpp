@@ -94,4 +94,5 @@ double gpu_busy_ms();
 std::uint64_t primitives_drawn();
 void stats();
 
+bool material_ready();
 }

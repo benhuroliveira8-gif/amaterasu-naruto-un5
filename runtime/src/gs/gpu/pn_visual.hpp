@@ -14,6 +14,15 @@ void set_look(const Look &look);
 void set_scene_effects(std::uint32_t packed);  // brilho | sombra nos cantos << 8 | luz de contorno << 16 (0 a 255 cada)
 void set_aniso(bool on);
 
+// Quadros intermediarios: o jogo faz 30 imagens por segundo; com hz > 0 a tela recebe `hz` por segundo, com o movimento preenchido
+void set_smooth(int hz);
+int smooth_hz();
+void hold_smooth(bool on);  // menu aberto ou jogo parado
+bool between_ready();
+void present_between();
+bool between_room();
+void set_between_hook(void (*hook)());  // chamada entre um pedaco e outro do trabalho da placa: mostra o quadro que estiver na hora
+
 // Antes e depois: guarda a proxima imagem como "antes" e mostra as duas, divididas em `split` (0 a 1; negativo = desligado)
 void keep_before();
 bool before_ready();

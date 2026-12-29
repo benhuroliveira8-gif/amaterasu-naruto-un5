@@ -1,4 +1,5 @@
 // [Projeto N] Nomes de textura compativeis com os pacotes HD do PCSX2. Ver pn_texhash.hpp.
+#include "ps2/pn_tempo.hpp"
 #include "pn_botoes.hpp"
 #include "pn_texhash.hpp"
 
@@ -32,6 +33,18 @@ char *pn_inflate(const char *data, int size, int *out) { return stbi_zlib_decode
 #include <unordered_set>
 #include <vector>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 namespace pn_hd {
 namespace {
 
@@ -63,7 +76,9 @@ struct Cached {
     std::uint32_t changes = 0;  // nomes novos seguidos sem achar no pacote (video, textura que muda todo quadro)
     std::string name;
     bool found = false;
+    bool stale = false;  // a imagem mudou e o nome nao foi refeito
 };
+bool g_stale = false;
 std::unordered_map<std::uint64_t, Cached> g_cache;  // chave: hash de TEX0 (bits que importam), TEXA e regiao
 std::unordered_set<std::string> g_seen_names;
 std::uint64_t g_found = 0, g_missing = 0, g_ct32_logged = 0;
@@ -312,7 +327,7 @@ void all_changed() {
 
 void clut_changed() { g_clut_ver = ++g_ver; }
 
-void note_mirror_ns(std::uint64_t ns) { g_mirror_ns += ns; }
+void note_mirror_ns(std::uint64_t ns) { g_mirror_ns += ns, pn_tempo::add(pn_tempo::names, ns / 1000); }
 
 void note_download(std::uint64_t bytes) {
     ++g_downloads;
@@ -633,7 +648,17 @@ void put_words(const Request &r, Loaded &l) {
     stbi_image_free(px);
 }
 
+// abrir texturas nao pode tirar tempo do jogo
+void step_back() {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#elif defined(__linux__)
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+#endif
+}
+
 void worker() {
+    step_back();
     for (;;) {
         Request r;
         {
@@ -692,11 +717,14 @@ const std::string *cached_name(std::uint64_t tex0, std::uint64_t texa, std::uint
         // so confere de novo 1 vez a cada 64 mudancas, para nao gastar a thread de desenho
         if (c.changes >= 16 && !c.found && (++c.changes & 63u) != 0) {
             ++g_skipped;
+            c.stale = true;
+            g_stale = true;
             return &c.name;
         }
         ++g_rehash;
+        c.stale = false;
         const auto t0 = std::chrono::steady_clock::now();
-        const std::string fresh = name_for(tex0, texa, clamp);
+        const std::string fresh = [&] { const pn_tempo::Scope timer(pn_tempo::names); return name_for(tex0, texa, clamp); }();
         g_hash_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
         const bool known = g_pack.count(fresh) || g_words.count(fresh);
         if (fresh != c.name && !known) ++c.changes;
@@ -734,8 +762,10 @@ const std::string *cached_name(std::uint64_t tex0, std::uint64_t texa, std::uint
                              static_cast<unsigned long long>(g_tex_only[PSMT8]), static_cast<unsigned long long>(g_tex_only[PSMT4]));
         }
     }
+    g_stale = c.stale;
     return &c.name;
 }
+bool name_is_stale() { return g_stale; }
 
 void set_words(bool on) { g_words_live.store(on); }
 bool words_live() { return g_words_live.load(std::memory_order_relaxed); }
@@ -747,6 +777,28 @@ const std::string *replacement(const std::string &name) {
     if (live())
         if (const auto it = g_pack.find(name); it != g_pack.end()) return &it->first;
     return nullptr;
+}
+
+// [Projeto N] Textura sem versao HD, usada muitas vezes: vira uma copia igual, ja com as cores prontas, na memoria da placa.
+// A imagem e a mesma; o que muda e que os desenhos deixam de depender da memoria do GS e podem ir juntos.
+constexpr const char *kPlain = "#1x";
+bool is_plain(const std::string &name) { return name.size() > 3 && name.compare(name.size() - 3, 3, kPlain) == 0; }
+const std::string *plain_copy(const std::string &name) {
+    static const bool off = std::getenv("PN_SEM_COPIA") != nullptr;
+    if (off) return nullptr;
+    struct Use { std::string key; std::uint32_t times = 0; };
+    static std::unordered_map<std::string, Use> uses;
+    static std::size_t kept = 0;
+    if (uses.size() > 20000) {  // imagens que mudam sempre: esquece as que nao chegaram a virar copia
+        for (auto it = uses.begin(); it != uses.end();) it = it->second.key.empty() ? uses.erase(it) : std::next(it);
+    }
+    Use &u = uses[name];
+    if (u.key.empty()) {
+        if (++u.times < 24 || kept >= 3000) return nullptr;
+        u.key = name + kPlain;
+        ++kept;
+    }
+    return &u.key;
 }
 
 std::string &g_buttons = *new std::string;  // so a thread de desenho usa; muda por g_buttons_next
@@ -791,9 +843,9 @@ const std::string *with_buttons(const std::string &name, const std::string *base
     return &it->first;
 }
 
-void request(const std::string &name, std::uint32_t tw, std::uint32_t th, std::uint32_t cap, std::uint64_t tex0, std::uint64_t texa) {
+void request(const std::string &name, std::uint32_t tw, std::uint32_t th, std::uint32_t cap, std::uint64_t tex0, std::uint64_t texa, std::uint32_t left, std::uint32_t top) {
     Request r{name, {}, {}, tw, th, cap, {}, nullptr, {}};
-    std::string source = name;
+    std::string source = is_plain(name) ? std::string() : name;
     if (const auto it = g_button_keys.find(name); it != g_button_keys.end()) {
         r.icons = it->second.icons;
         r.map = it->second.map;
@@ -819,7 +871,7 @@ void request(const std::string &name, std::uint32_t tw, std::uint32_t th, std::u
         read_palette(tex0, texa, pal);
         r.raw.resize(static_cast<std::size_t>(tw) * th);
         for (std::uint32_t y = 0; y < th; ++y)
-            for (std::uint32_t x = 0; x < tw; ++x) r.raw[static_cast<std::size_t>(y) * tw + x] = pal[ps2::gs::read_pixel(psm, tbp, tbw, x, y) & 0xFFu];
+            for (std::uint32_t x = 0; x < tw; ++x) r.raw[static_cast<std::size_t>(y) * tw + x] = pal[ps2::gs::read_pixel(psm, tbp, tbw, left + x, top + y) & 0xFFu];
     } else {
         if (const auto it = g_pack.find(source); it != g_pack.end()) r.path = it->second;
         if (r.path.empty()) return;

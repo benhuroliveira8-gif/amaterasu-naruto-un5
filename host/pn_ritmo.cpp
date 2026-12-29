@@ -1,6 +1,8 @@
 // [Projeto N] Ver pn_ritmo.hpp.
 #include "pn_ritmo.hpp"
 #include "pn_desempenho.hpp"
+#include "ps2/pn_tempo.hpp"
+#include "ps2/system.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -16,6 +18,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
+#include <string>
 
 namespace pn_ritmo {
 namespace {
@@ -57,6 +61,8 @@ void set_window(SDL_Window *window) {
     if (d >= 0 && SDL_GetCurrentDisplayMode(d, &m) == 0) g_refresh = m.refresh_rate;
     g_primary = d == 0;
 }
+
+int refresh() { return g_refresh.load(); }
 
 void sleep_until(std::uint64_t target, bool (*stop)()) {
     const double f = freq();
@@ -108,6 +114,44 @@ void Clock::wait(double hz, bool lock, bool (*stop)()) {
     note(std::max(0.0, late * 1000.0 / f));
 }
 
+// Um quadro atrasou: o que mais cresceu desde o quadro anterior leva a culpa. Vai para o log, para o relato do jogador dizer a causa.
+constexpr const char *kBlame[] = {"disco", "texturas novas", "memoria de textura", "nomes de textura", "tela/placa", "envio a placa", "desenho", "geometria", "placa de video", "jogo"};
+void Clock::blame(double ms, bool late) {
+    static_assert(pn_tempo::kParts == 9);
+    double spent[10] = {};
+    for (int i = 0; i < pn_tempo::kParts; ++i) {
+        const std::uint64_t now = pn_tempo::g_us[i].load(std::memory_order_relaxed);
+        spent[i] = static_cast<double>(now - seen_us_[i]) / 1000.0;
+        seen_us_[i] = now;
+    }
+    double waited[3];
+    for (int i = 0; i < 3; ++i) {
+        const double now = ps2::thread_waited_ms(i);
+        waited[i] = now - seen_wait_[i];
+        seen_wait_[i] = now;
+    }
+    const std::uint32_t tasks = pn_tempo::g_tasks.load() - seen_tasks_;
+    seen_tasks_ += tasks;
+    if (!late) return;
+    if (ms > 21.0 && shown_ < 8) {  // alguns exemplos por minuto, com tudo o que se sabe
+        ++shown_;
+        std::fprintf(stderr, "[travada] %.0f ms | placa %.1f ms, tarefas %u, alivio %.0f%% | tela %.1f, envio %.1f, nomes %.1f, texturas %.1f, memoria %.1f, disco %.1f | espera: jogo %.0f, geometria %.0f, desenho %.0f\n", ms,
+                     static_cast<double>(pn_tempo::g_card_ms.load()), tasks, static_cast<double>(pn_tempo::g_cut.load()) * 100.0, spent[pn_tempo::screen], spent[pn_tempo::submit], spent[pn_tempo::names], spent[pn_tempo::textures],
+                     spent[pn_tempo::texture_memory], spent[pn_tempo::disc], waited[0], waited[1], waited[2]);
+    }
+    // o jogo esperou pelas outras threads? entao foi quem menos descansou; senao, foi o proprio jogo
+    double known = 0.0;
+    for (int i = 0; i < pn_tempo::kParts; ++i) known = std::max(known, spent[i]);
+    if (known < ms * 0.25) {
+        if (waited[0] < ms * 0.25) spent[9] = ms;
+        else if (waited[2] <= waited[1]) spent[pn_tempo::drawing] = ms;
+        else spent[pn_tempo::geometry] = ms;
+    }
+    const auto who = static_cast<std::size_t>(std::max_element(spent, spent + 10) - spent);
+    ++blames_[who];
+    costs_[who] = std::max(costs_[who], ms);
+}
+
 void Clock::note(double late_ms) {
     const std::uint64_t now = SDL_GetPerformanceCounter();
     if (last_) {
@@ -119,6 +163,7 @@ void Clock::note(double late_ms) {
             pn_desempenho::frame(ms, late_ms > 4.0);
         }
         if (late_ms > 4.0) ++late_;
+        blame(ms, late_ms > 4.0 && ms < 1000.0);
     }
     last_ = now;
     if (!log_at_) log_at_ = now;
@@ -130,6 +175,7 @@ void Clock::report() {
     const std::lock_guard<std::mutex> lock(mutex_);
     log_at_ = SDL_GetPerformanceCounter();
     ++reports_;
+    shown_ = 0;
     if (times_.size() > 30) {  // num PC lento, 15 segundos rendem poucos quadros
         std::vector<float> t = times_;
         std::sort(t.begin(), t.end());
@@ -138,7 +184,17 @@ void Clock::report() {
         const auto at = [&](double q) { return static_cast<double>(t[std::min(t.size() - 1, static_cast<std::size_t>(q * static_cast<double>(t.size())))]); };
         std::fprintf(stderr, "[ritmo] %s: %zu quadros, media %.2f fps, 99%% ate %.1f ms, 99,9%% ate %.1f ms, pior %.1f ms, atrasados %u, tela %d Hz%s%s\n", name_, t.size(),
                      1000.0 * static_cast<double>(t.size()) / sum, at(0.99), at(0.999), worst_, late_, g_refresh.load(), g_primary.load() ? "" : " (secundaria)", pn_desempenho::log_line().c_str());
+        std::string why;
+        for (std::size_t i = 0; i < std::size(kBlame); ++i)
+            if (blames_[i]) {
+                char part[80];
+                std::snprintf(part, sizeof part, "%s%s %u (ate %.0f ms)", why.empty() ? "" : " | ", kBlame[i], blames_[i], costs_[i]);
+                why += part;
+            }
+        if (!why.empty()) std::fprintf(stderr, "[atrasos] %s\n", why.c_str());
     }
+    std::fill(std::begin(blames_), std::end(blames_), 0u);
+    std::fill(std::begin(costs_), std::end(costs_), 0.0);
     times_.clear();
     late_ = 0;
     worst_ = 0.0;

@@ -1,6 +1,9 @@
 // [Projeto N] Ver pn_desempenho.hpp.
 #include "pn_desempenho.hpp"
 
+#include <atomic>
+#include <chrono>
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -57,6 +60,31 @@ void frame(double ms, bool late) {
     g_now.worst = std::max(g_now.worst, ms);
 }
 
+std::atomic<unsigned> g_shown{0};
+std::atomic<double> g_screen_fps{0.0};
+double g_late_sum = 0.0, g_late_worst = 0.0;
+unsigned g_late_count = 0, g_late_bad = 0;
+unsigned g_skipped = 0;
+void between_late(double ms) {
+    if (ms > 90.0) { ++g_skipped; return; }
+    g_late_sum += ms, ++g_late_count, g_late_bad += ms > 3.0;
+    g_late_worst = std::max(g_late_worst, ms);
+}
+void shown() {
+    static auto start = std::chrono::steady_clock::now();
+    ++g_shown;
+    const auto now = std::chrono::steady_clock::now();
+    const double s = std::chrono::duration<double>(now - start).count();
+    if (s < 1.0) return;
+    g_screen_fps = s < 3.0 ? g_shown.load() / s : 0.0;
+    static int told = 0;
+    if (++told % 30 == 5) std::fprintf(stderr, "[quadros] tela: %.0f por segundo, fora da hora: media %.1f ms, pior %.1f ms, %u de %u acima de 3 ms, pulados %u\n", g_screen_fps.load(), g_late_sum / std::max(1u, g_late_count), g_late_worst, g_late_bad, g_late_count, g_skipped);
+    if (told % 30 == 5) g_late_sum = g_late_worst = 0.0, g_late_count = g_late_bad = g_skipped = 0;
+    g_shown = 0;
+    start = now;
+}
+double screen_fps() { return g_screen_fps.load(); }
+
 void second(const Load &l) {
     const std::lock_guard<std::mutex> lock(g_mutex);
     if (g_now.frames < 5) { g_now = {}; return; }  // menu aberto ou carregando
@@ -110,6 +138,18 @@ std::vector<float> history() {
     std::vector<float> v;
     for (std::size_t i = 0; i < g_count; ++i) v.push_back(g_times[(g_at + g_times.size() - g_count + i) % g_times.size()]);
     return v;
+}
+
+// [Projeto N] Windows: sem economia de energia neste programa (em processador com nucleos lentos o jogo ia parar neles) e um
+// pouco na frente dos programas em segundo plano
+void prefer_speed() {
+#ifdef _WIN32
+    struct State { ULONG version, control, state; } off{1, 1, 0};  // PROCESS_POWER_THROTTLING_EXECUTION_SPEED desligado
+    using Fn = BOOL(WINAPI *)(HANDLE, int, LPVOID, DWORD);
+    if (const auto set = reinterpret_cast<Fn>(reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation"))))
+        set(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &off, sizeof off);
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+#endif
 }
 
 std::string log_line() {

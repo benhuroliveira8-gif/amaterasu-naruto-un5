@@ -48,6 +48,8 @@ O pacote é gerado no Linux com `scripts/pacote_windows.sh` (as dependências es
 - Resolução interna de 1x a 5x e suavização de bordas
 - Qualidade em um clique (Leve, Equilibrado, Máximo), com ajuste automático na primeira vez e página de desempenho
 - Visual melhorado, opcional: sombra suave, brilho nos golpes, luz nos personagens, chão nítido e cores, com antes e depois
+- Remaster visual, com cada item opcional: clima e tempo dinâmico (sol, nuvens, chuva e trovão), grama 3D, água com reflexo, luz realista, materiais nos personagens e física da roupa e do cabelo
+- 120 e 144 quadros por segundo, com quadros criados entre os do jogo (experimental)
 - Tela 16:9 e ritmo de 60 ou 50 Hz
 - Menu de configurações no jogo (F1), em português ou inglês: gráficos, tela, áudio, controles e salvar
 - Interface na proporção certa em 16:9 (barras de vida, retratos, mapa e textos)
@@ -61,6 +63,7 @@ O pacote é gerado no Linux com `scripts/pacote_windows.sh` (as dependências es
 ## Problemas conhecidos
 - A tradução é de fã e pode ter frases a melhorar; as vozes continuam as originais
 - Em 16:9, algumas telas de menu ainda podem ter um elemento fora do lugar (a opção "Interface sem esticar" desliga o ajuste)
+- Testado por nós só em placa NVIDIA. Em AMD e vídeo integrado, contamos com os relatos dos jogadores
 - A 60 Hz a luta roda cerca de 20% mais rápida que na versão europeia original
 
 ## Créditos

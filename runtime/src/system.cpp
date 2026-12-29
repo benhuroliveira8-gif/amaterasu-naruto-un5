@@ -3,6 +3,7 @@
 #include "vif.hpp"
 #include "vu_micro.hpp"
 #include "gs/gs.hpp"
+#include "ps2/pn_fundo.hpp"
 #include "gs/queue.hpp"
 #include "hw.hpp"
 #include "iop/iop.hpp"
@@ -18,6 +19,7 @@
 #include "ps2/state_request.hpp"
 #include "pn_estado.hpp"
 #include "pn_arco.hpp"
+#include "ps2/pn_clima.hpp"
 #include "ps2/system.hpp"
 #include "ps2/salvar.hpp"
 #include "ps2/video.hpp"
@@ -232,6 +234,7 @@ void vblank() {
     salvar::tick();
     apply_patches(false);
     pn_arco::on_vblank();  // [Projeto N]
+    pn_clima::on_vblank();
     if (g_options.on_vblank) g_options.on_vblank();
     iop::sio2::flush_cards();
     if (g_options.trace_iop_modules && g_frames % 25 == 0) std::fprintf(stderr, "[frame] %llu prims %llu\n", static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(gs::primitives_drawn()));
@@ -401,10 +404,23 @@ void machine_state(state::Stream &s) {
 bool save_state(const std::string &path) {
     try {
         state::Writer w;
+        static std::size_t last = 0;
+        w.out.reserve(last + (last >> 4));  // crescer aos poucos copiava tudo varias vezes
         machine_state(w);
+        last = w.out.size();
         if (pn_estado::is_save(path)) {  // [Projeto N] salvar em qualquer ponto
             if (!pn_estado::write(path, w.out, iop::sio2::card_print())) throw std::runtime_error("cannot write " + path);
             std::fprintf(stderr, "[state] saved frame %llu to %s\n", static_cast<unsigned long long>(g_frames), path.c_str());
+            return true;
+        }
+        if (path == "capturas/estado.bin") {  // F9: o jogo segue enquanto o disco grava
+            const std::uint64_t frame = g_frames;
+            pn_fundo::run([data = std::move(w.out), path, frame] {
+                std::ofstream out(path, std::ios::binary);
+                out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+                std::fprintf(stderr, out ? "[state] saved frame %llu to %s (%zu KB)\n" : "[state] cannot save: %llu %s %zu\n", static_cast<unsigned long long>(frame), path.c_str(), data.size() >> 10);
+                std::fflush(stderr);
+            });
             return true;
         }
         std::ofstream out(path, std::ios::binary);
@@ -436,6 +452,7 @@ bool g_state_intact = false;  // [Projeto N] a leitura falhou antes de mexer no 
 void reload_memory_card() { iop::sio2::reload_card(); }
 
 bool load_state(const std::string &path) {
+    pn_fundo::wait();
     g_state_intact = false;
     if (pn_estado::is_save(path)) {  // [Projeto N]
         std::vector<std::uint8_t> raw;

@@ -61,6 +61,9 @@ add_library(ps2runtime STATIC
     runtime/src/pn_salvar.cpp
     runtime/src/pn_estado.cpp
     runtime/src/pn_arco.cpp
+    runtime/src/pn_clima.cpp
+    runtime/src/pn_modelo.cpp
+    runtime/src/pn_roupa.cpp
     runtime/src/iop/cpu.cpp
     runtime/src/iop/kernel.cpp
     runtime/src/iop/libs.cpp
@@ -89,8 +92,12 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
     add_custom_command(OUTPUT "${PS2_SMAA_WGSL}"
         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/smaa.wgsl -DOUT=${PS2_SMAA_WGSL} -DNAME=kSmaaShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
         DEPENDS runtime/src/gs/gpu/smaa.wgsl cmake/embed.cmake)
+    set(PS2_FRAMES_WGSL "${CMAKE_BINARY_DIR}/quadros_wgsl.cpp")
+    add_custom_command(OUTPUT "${PS2_FRAMES_WGSL}"
+        COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/quadros.wgsl -DOUT=${PS2_FRAMES_WGSL} -DNAME=kFramesShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+        DEPENDS runtime/src/gs/gpu/quadros.wgsl cmake/embed.cmake)
     target_include_directories(ps2runtime PRIVATE third_party/smaa)
-    target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/pn_smaa.cpp runtime/src/gs/gpu/pn_texdump.cpp runtime/src/gs/pn_texhash.cpp runtime/src/gs/pn_hud.cpp runtime/src/gs/pn_botoes.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}" "${PS2_SMAA_WGSL}")
+    target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/pn_smaa.cpp runtime/src/gs/gpu/pn_quadros.cpp runtime/src/gs/gpu/pn_texdump.cpp runtime/src/gs/pn_texhash.cpp runtime/src/gs/pn_hud.cpp runtime/src/gs/pn_botoes.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}" "${PS2_SMAA_WGSL}" "${PS2_FRAMES_WGSL}")
     target_compile_definitions(ps2runtime PUBLIC PS2_GPU)
     if(EMSCRIPTEN)
         target_compile_options(ps2runtime PUBLIC --use-port=emdawnwebgpu)
@@ -130,7 +137,7 @@ option(PS2_HOST_OBJECTS "Build the game-independent objects and the Windows buil
 if(PS2_HOST_OBJECTS AND WIN32)
     enable_language(RC)
     find_package(SDL2 REQUIRED)
-    add_library(ps2host OBJECT host/main.cpp host/window.cpp host/pn_menu.cpp host/pn_capitulo.cpp host/pn_heroes.cpp host/pn_h3texto.cpp host/pn_ritmo.cpp host/pn_desempenho.cpp host/pn_rede.cpp host/pn_dialogo.cpp host/pn_ui.cpp host/res/un5.rc
+    add_library(ps2host OBJECT host/main.cpp host/window.cpp host/pn_menu.cpp host/pn_capitulo.cpp host/pn_heroes.cpp host/pn_h3texto.cpp host/pn_ritmo.cpp host/pn_trovao.cpp host/pn_desempenho.cpp host/pn_rede.cpp host/pn_dialogo.cpp host/pn_ui.cpp host/res/un5.rc
         third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
         third_party/imgui/imgui_widgets.cpp third_party/imgui/backends/imgui_impl_sdl2.cpp
         third_party/imgui/backends/imgui_impl_wgpu.cpp)
@@ -197,7 +204,7 @@ if(PS2_GENERATED)
         target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
         target_link_libraries(ps2run PRIVATE SDL2::SDL2)
         # [Projeto N] menu de configuracoes (Dear ImGui, MIT) desenhado por cima da imagem pela WebGPU
-        target_sources(ps2run PRIVATE host/pn_menu.cpp host/pn_capitulo.cpp host/pn_heroes.cpp host/pn_h3texto.cpp host/pn_ritmo.cpp host/pn_desempenho.cpp host/pn_rede.cpp host/pn_dialogo.cpp host/pn_ui.cpp
+        target_sources(ps2run PRIVATE host/pn_menu.cpp host/pn_capitulo.cpp host/pn_heroes.cpp host/pn_h3texto.cpp host/pn_ritmo.cpp host/pn_trovao.cpp host/pn_desempenho.cpp host/pn_rede.cpp host/pn_dialogo.cpp host/pn_ui.cpp
             third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
             third_party/imgui/imgui_widgets.cpp third_party/imgui/backends/imgui_impl_sdl2.cpp
             third_party/imgui/backends/imgui_impl_wgpu.cpp)

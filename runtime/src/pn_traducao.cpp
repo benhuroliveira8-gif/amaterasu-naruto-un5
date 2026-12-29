@@ -20,6 +20,7 @@
 namespace ps2 {
 void save_hook(Cpu &c);
 void save_point_hook(Cpu &c);
+void cloth_hook(Cpu &c);  // pn_roupa.cpp
 namespace {
 
 // Memoria do nucleo do PS2 que este motor nao usa: um rodizio de frases, lidas pelo jogo logo em seguida.
@@ -103,6 +104,7 @@ void collect_missing(const std::string &path) { g_missing = path; }
 void text_hook(Cpu &c, int reg) {
     if (reg == 64) return save_hook(c);  // telas de salvar: ver pn_salvar.cpp
     if (reg == 65) return save_point_hook(c);
+    if (reg == 66) return cloth_hook(c);
     static const bool from_environment = [] {  // testes sem janela
         const char *path = std::getenv("AMATERASU_TRADUCAO");
         if (path) g_on = traducao::load(path) > 0;

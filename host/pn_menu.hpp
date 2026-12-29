@@ -34,6 +34,20 @@ struct Config {
     bool hz60 = true;       // vale ao reiniciar
     int edge_aa = 2;        // suavizacao de bordas: 0 = desligada, 1 = rapida, 2 = SMAA
     int crt = 0;            // filtro de TV antiga: 0 = desligado, 1 = linhas, 2 = tubo
+    bool climate = true;         // clima do modo historia: luz de fim de tarde, sol, folhas e areia (95% a pedido)
+    int climate_light = 95, climate_wind = 70;
+    bool climate_fights = true; // tambem nas lutas
+    bool cloth = true;          // fisica da roupa, da faixa e do cabelo
+    int cloth_force = 70;
+    bool grass = true;          // grama 3D nos chaos verdes
+    bool water = true;          // agua espelhada e chakra nos pes
+    bool golden = true;         // luz dourada de fim de tarde (falso = natural)
+    int rain = 1;               // chuva: 0 desligada, 1 as vezes, 2 sempre
+    bool material = true;       // pano, cabelo, pele, couro e metal ponto por ponto
+    bool real_light = true;     // luz atual nos personagens (falso = sombra de desenho)
+    int screen_rate = 0;        // quadros na tela: 0 os do jogo, 1 120, 2 144, 3 os do monitor
+    int model = 3;              // personagens arredondados: 1 = original, 2, 3
+    bool relief = true;          // quadro pesado: menos pontos nos blocos mais carregados, para nao cair de 60
     bool sharp_shadows = true;   // sombra dos personagens com todas as amostras (so faz diferenca acima de 1x)
     bool hud_ratio = true;       // interface na proporcao certa em 16:9
     int buttons = 0;             // botoes na tela: 0 = conforme o controle, 1 = PlayStation, 2 = Xbox

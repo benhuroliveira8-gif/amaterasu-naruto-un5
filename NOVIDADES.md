@@ -1,5 +1,41 @@
 # Novidades
 
+## 1.4.0-beta
+
+- **Clima em todos os cenários:** no modo história, nas cenas de conversa e nas lutas. Luz de fim de tarde, sol com raios, névoa ao longe, folhas na vila e na mata, areia no deserto, poeira no ar das salas e grutas e vaga-lumes à noite. Os golpes definitivos ficam com a luz original. Opção no F1, em Gráficos, com luz e vento separados, e dá para deixar as lutas com a luz original.
+- **Deserto:** areia com ondas de vento e grão, pegadas em relevo no lugar das bolinhas pretas do jogo e tempestade de poeira. Vale também nas lutas.
+- **Grama 3D:** o chão verde ganha folhas de verdade, que balançam com o vento e cobrem os pés. Opção no F1.
+- **Água espelhada:** o lago, o rio e a arena debaixo da ponte ganham ondas, brilho do sol e reflexo do cenário e dos personagens. Quem anda sobre a água tem um brilho azul de chakra nos pés e deixa anéis a cada passo. Opção no F1.
+- **Luz dourada:** fim de tarde com feixes de sol largos, céu alaranjado e pontos de luz no ar. Dá para voltar à luz natural no F1.
+- **Luz realista nos personagens:** rosto, cabelo e roupa com volume, sombra quente e cor viva, no lugar da sombra chapada. Contorno preto mais fino. Dá para voltar à sombra de desenho no F1.
+- **Materiais nos personagens:** a luz é calculada ponto por ponto. O pano tem trama e dobras que aparecem quando o braço ou a perna dobra; o cabelo tem fios e um brilho que corre com a luz; a pele passa macia da luz para a sombra; os olhos ficam úmidos; a sandália e a bolsa têm grão de couro; e a placa da bandana reflete o céu. A beira dos ombros, das mãos e do cabelo ficou mais redonda. Opção no F1, em Gráficos.
+- **Tempo dinâmico:** faz sol, as nuvens fecham, começa a chover com raios e trovões, a chuva passa e o céu abre de novo. O chão molha aos poucos, forma poças que refletem e se mexem com os passos, e depois seca. Cabelo e roupa ficam molhados. Dentro das casas a chuva soa abafada. O trovão é calculado como o de verdade: estalo de perto, ronco comprido de longe. Com o céu fechado não há sol nem sombra forte. No deserto nunca chove. No F1: desligada, dinâmica ou sempre.
+- **120 e 144 quadros por segundo:** o jogo original faz 30 imagens por segundo; agora dá para preencher o movimento com quadros criados na hora. Opção no F1, em Tela.
+- **Árvores vivas:** os galhos balançam com a rajada, e as copas têm folhas com volume, que tremem e deixam passar a luz do sol.
+- **Personagens mais redondos:** rosto, braços, cabelo e roupa sem as quinas do PS2, com contorno e sombra mais lisos. Usa os modelos do próprio jogo. Opção no F1, em Gráficos.
+- **Física da roupa:** a faixa da testa, o cabelo preso, o cachecol e as abas da roupa balançam com o vento do cenário e com o movimento do personagem. A calça, as mangas e a barra da jaqueta também têm peso: atrasam na corrida e tremem no vento. Vale para todos os personagens. Opção no F1, em Gráficos.
+
+Desempenho, contra as quedas de quadros nas lutas e em PCs mais fracos:
+
+- Golpes e jutsus: o detalhe extra dos personagens agora tem um teto por quadro. Numa cena de golpe, de 131 mil triângulos para 44 mil, com a mesma aparência.
+- Menos engasgo ao sair do menu para um mapa ou uma luta: a placa de vídeo baixa a velocidade durante o carregamento, e as primeiras cenas saíam atrasadas. Agora ela recebe um trabalho leve antes e chega acordada.
+- "Segurar os 60 quadros" age no mesmo quadro em que a cena fica pesada, e não só no seguinte.
+- A foto da tela (F9) é gravada em segundo plano, sem parar o jogo tanto tempo.
+- O brilho dos golpes não faz mais a roupa e o rosto dos personagens brilharem no escuro.
+- Foto do personagem no jutsu: não corta mais os golpes que passam por ela, e o rosto não estoura de luz.
+- A placa de vídeo não pinta mais o que fica escondido atrás de paredes, chão e roupa: metade das leituras de textura, com a imagem idêntica.
+- Fogo, fumaça e explosões (como as do Deidara) usam o cache de texturas da placa em vez do caminho lento.
+- Com os materiais ligados, cada personagem é desenhado uma vez só, e não duas: a luz nova não custa quadros.
+- Fumaça, areia e poeira dos golpes não param mais a placa de vídeo a cada pedaço: numa luta pesada, de 21 mil tarefas para 600, com a imagem idêntica.
+- Se o jogo pesar, o ajuste automático liga primeiro "Segurar os 60 quadros", antes de desligar qualquer efeito.
+- O desenho da cena ficou mais leve para a placa de vídeo, com a mesma imagem.
+- Nova opção "Segurar os 60 quadros" (já vem ligada): se um golpe com muita fumaça e luz não couber no tempo da placa, só as partes mais pesadas da cena ficam um pouco mais simples por um instante. Barras de vida e textos não mudam.
+- Muito menos tarefas separadas para a placa de vídeo: numa luta pesada, de cerca de 800 por quadro para 60.
+- O disco do jogo é lido em segundo plano. Antes, um HD lento podia parar o jogo por um momento.
+- Texturas HD grandes entram aos poucos, e a memória delas já é reservada no começo (placas dedicadas com pacote HD).
+- O jogo tem prioridade sobre a abertura das texturas, e o Windows não o coloca mais em modo de economia.
+- O registro do jogo agora diz a causa de cada atraso.
+
 ## 1.3.0-beta
 Desempenho:
 - **Ajuste automático**: na primeira vez, o jogo escolhe a qualidade pela placa de vídeo. Se o PC não der conta, ele avisa e baixa a qualidade (F1 > Gráficos)

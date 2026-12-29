@@ -10,6 +10,10 @@
 #include "pn_rede.hpp"
 #include "../runtime/src/gs/gpu/pn_visual.hpp"
 
+#include "ps2/pn_clima.hpp"
+#include "pn_ritmo.hpp"
+#include "ps2/pn_modelo.hpp"
+#include "ps2/pn_roupa.hpp"
 #include "ps2/salvar.hpp"
 #include "ps2/traducao.hpp"
 #include "ps2/memory.hpp"
@@ -64,6 +68,7 @@ namespace ps2::gs::gpu {
 void set_overlay(bool (*wants)(), void (*draw)(WGPUDevice, WGPUQueue, WGPUTextureFormat, WGPURenderPassEncoder, std::uint32_t, std::uint32_t));
 void set_vsync(bool on);
 void set_sharp_shadows(bool on);
+void set_relief(bool on);
 }
 
 namespace ps2 { extern std::atomic<bool> g_story_ending; }
@@ -386,6 +391,12 @@ void apply_look(const Config &c) {
     ps2::gs::gpu::set_look(l);
 }
 // Tudo o que muda na hora, sem reiniciar. Com o jogo parado no menu, quem chama deixa rodar alguns quadros (g_step).
+// 120, 144 ou a taxa do monitor: os quadros do meio sao criados (gs/gpu/pn_quadros.cpp)
+void apply_rate(int choice) {
+    if (std::getenv("PN_QUADROS")) return;
+    const int screen = pn_ritmo::refresh();
+    ps2::gs::gpu::set_smooth(choice == 1 ? 120 : choice == 2 ? 144 : choice == 3 ? std::clamp(screen > 0 ? screen : 120, 60, 360) : 0);
+}
 void apply_picture(const Config &c) {
     ps2::set_video_options(video_bits(c));
     apply_look(c);
@@ -393,6 +404,17 @@ void apply_picture(const Config &c) {
     ps2::gs::gpu::set_scene_effects(part(c.glow) | (part(c.corner) << 8) | (part(c.rim) << 16));
     ps2::gs::gpu::set_aniso(c.aniso);
     ps2::gs::gpu::set_sharp_shadows(c.sharp_shadows);
+    pn_clima::set_options(c.climate, c.climate_light, c.climate_wind, c.climate_fights);
+    pn_roupa::set_options(c.cloth, c.cloth_force);
+    ps2::pn_modelo::set_level(c.model);
+    ps2::pn_modelo::set_light(c.real_light);
+    ps2::pn_modelo::set_material(c.material);
+    pn_clima::set_rain(c.rain);
+    pn_clima::set_grass(c.grass);
+    pn_clima::set_water(c.water);
+    pn_clima::set_golden(c.golden);
+    apply_rate(c.screen_rate);
+    ps2::gs::gpu::set_relief(c.relief);
     if (g_hd_available) pn_hd::set_live(c.hd);
 }
 
@@ -427,10 +449,24 @@ void tune() {
     const Uint32 now = SDL_GetTicks();
     if (now - at < 1000) return;
     at = now;
+    if (g_cfg.screen_rate == 3) apply_rate(3);  // a janela pode ter ido para outro monitor
     if (g_launcher || paused() || fast_speed() > 1 || !pn_desempenho::struggling(target_fps())) return;
     const char *what = nullptr;
     if (g_cfg.auto_tune) {
-        if (g_cfg.glow || g_cfg.corner || g_cfg.rim) g_cfg.glow = g_cfg.corner = g_cfg.rim = 0, what = T("o visual melhorado", "the enhanced visuals");
+        if (!g_cfg.relief) {  // o mais barato primeiro: nao tira nenhum efeito
+            g_cfg.relief = true;
+            ps2::gs::gpu::set_relief(true);
+            save();
+            pn_desempenho::reset();
+            toast(T("O jogo estava pesado: liguei \"Segurar os 60 quadros\"", "The game was running slowly: turned on \"Hold 60 fps\""), 6000);
+            return;
+        }
+        if (g_cfg.screen_rate) g_cfg.screen_rate = 0, what = T("os quadros extras (voltou para 60)", "the extra frames (back to 60)");
+        else if (g_cfg.climate && g_cfg.grass && pn_clima::showing()) g_cfg.grass = false, what = T("a grama 3D", "the 3D grass");
+        else if (g_cfg.climate && g_cfg.water && pn_clima::showing()) g_cfg.water = false, what = T("a água espelhada", "the mirror water");
+        else if (g_cfg.model > 1) g_cfg.model = 1, what = T("os personagens arredondados", "the rounder characters");
+        else if (g_cfg.climate && pn_clima::showing()) g_cfg.climate = false, what = T("o clima dos cenários", "the scenery weather");
+        else if (g_cfg.glow || g_cfg.corner || g_cfg.rim) g_cfg.glow = g_cfg.corner = g_cfg.rim = 0, what = T("o visual melhorado", "the enhanced visuals");
         else if (g_cfg.edge_aa == 2) g_cfg.edge_aa = 1, what = T("o SMAA (ficou a suavização rápida)", "SMAA (fast smoothing is on)");
         else if (g_cfg.aniso) g_cfg.aniso = false, what = T("o chão nítido", "sharp floors");
         else if (g_cfg.sharp_shadows || g_cfg.fine_downscale || g_cfg.edge_aa) g_cfg.sharp_shadows = g_cfg.fine_downscale = false, g_cfg.edge_aa = 0, what = T("a suavização e as sombras definidas", "smoothing and sharp shadows");
@@ -664,6 +700,21 @@ void load() {
     num("suavizacao", g_cfg.edge_aa, 0, 2);
     num("filtro_tv", g_cfg.crt, 0, 2);
     flag("sombras_definidas", g_cfg.sharp_shadows);
+    flag("clima", g_cfg.climate);
+    num("clima_luz", g_cfg.climate_light, 0, 100);
+    num("clima_vento", g_cfg.climate_wind, 0, 100);
+    flag("clima_lutas", g_cfg.climate_fights);
+    flag("roupa", g_cfg.cloth);
+    num("roupa_forca", g_cfg.cloth_force, 10, 100);
+    num("personagens", g_cfg.model, 1, 3);
+    flag("luz_realista", g_cfg.real_light);
+    flag("materiais", g_cfg.material);
+    num("chuva", g_cfg.rain, 0, 2);
+    flag("grama", g_cfg.grass);
+    flag("agua", g_cfg.water);
+    flag("luz_dourada", g_cfg.golden);
+    num("quadros_tela", g_cfg.screen_rate, 0, 3);
+    flag("segurar_60", g_cfg.relief);
     flag("interface_proporcional", g_cfg.hud_ratio);
     num("botoes_na_tela", g_cfg.buttons, 0, 2);
     num("idioma", g_cfg.language, 0, 2);
@@ -683,6 +734,11 @@ void load() {
     num("cor_temperatura", g_cfg.warmth, -50, 50);
     flag("videos_nitidos", g_cfg.video_sharp);
     flag("ajuste_automatico", g_cfg.auto_tune);
+    int tuned = 0;
+    num("ajuste_versao", tuned, 0, 99);
+    // a teste11 tinha um passo repetido que pesava em todas as cenas, e o ajuste automatico desligou efeitos por causa dele: volta tudo uma vez
+    if (tuned < 13 && g_cfg.auto_tune) g_cfg.relief = true;  // zero engasgo: so age quando a cena nao cabe no tempo
+    if (tuned < 12 && g_cfg.auto_tune) g_cfg.grass = g_cfg.water = g_cfg.relief = true, g_cfg.model = 3;
     num("tema", g_cfg.theme, 0, pn_ui::kThemeCount - 1);
     flag("discord", g_cfg.discord);
     flag("avisar_versao", g_cfg.news);
@@ -733,6 +789,22 @@ void save() {
     f << "suavizacao=" << g_cfg.edge_aa << "\n";
     f << "filtro_tv=" << g_cfg.crt << "\n";
     f << "sombras_definidas=" << g_cfg.sharp_shadows << "\n";
+    f << "clima=" << g_cfg.climate << "\n";
+    f << "clima_luz=" << g_cfg.climate_light << "\n";
+    f << "clima_vento=" << g_cfg.climate_wind << "\n";
+    f << "clima_lutas=" << g_cfg.climate_fights << "\n";
+    f << "roupa=" << g_cfg.cloth << "\n";
+    f << "roupa_forca=" << g_cfg.cloth_force << "\n";
+    f << "personagens=" << g_cfg.model << "\n";
+    f << "luz_realista=" << g_cfg.real_light << "\n";
+    f << "materiais=" << g_cfg.material << "\n";
+    f << "chuva=" << g_cfg.rain << "\n";
+    f << "grama=" << g_cfg.grass << "\n";
+    f << "agua=" << g_cfg.water << "\n";
+    f << "luz_dourada=" << g_cfg.golden << "\n";
+    f << "quadros_tela=" << g_cfg.screen_rate << "\n";
+    f << "segurar_60=" << g_cfg.relief << "\n";
+    f << "ajuste_versao=13\n";
     f << "interface_proporcional=" << g_cfg.hud_ratio << "\n";
     f << "botoes_na_tela=" << g_cfg.buttons << "\n";
     f << "idioma=" << g_cfg.language << "\n";
@@ -1503,6 +1575,10 @@ void page_graphics() {
         Row r(T("Sombras definidas", "Sharp shadows"), T("Desligado: borradas, como no PS2", "Off: blurry, same as PS2"));
         if (pn_ui::toggle("sombras", &g_cfg.sharp_shadows)) { ps2::gs::gpu::set_sharp_shadows(g_cfg.sharp_shadows); g_step = 6; }
     }
+    {
+        Row r(T("Segurar os 60 quadros", "Hold 60 frames"), T("Se a placa não der conta, suaviza por um instante só as partes mais pesadas da cena", "When the graphics card can't keep up, softens only the heaviest parts of the scene for a moment"));
+        if (pn_ui::toggle("segurar60", &g_cfg.relief)) ps2::gs::gpu::set_relief(g_cfg.relief);
+    }
     pn_ui::end_card();
 
     pn_ui::begin_card("visual", T("Visual melhorado", "Enhanced visuals"));
@@ -1519,6 +1595,71 @@ void page_graphics() {
     strength(T("Brilho dos golpes", "Attack glow"), T("Chakra, fogo, raios e Rasengan", "Chakra, fire, lightning and Rasengan"), "##glow", &g_cfg.glow);
     strength(T("Sombra nos cantos", "Corner shadows"), T("Dá profundidade ao cenário", "Gives the scenery depth"), "##canto", &g_cfg.corner);
     strength(T("Luz de contorno", "Rim light"), T("Destaca os personagens do fundo. Em teste", "Lifts characters off the background. Experimental"), "##luz", &g_cfg.rim);
+    pn_ui::end_card();
+
+    pn_ui::begin_card("clima", T("Clima dos cenários", "Scenery weather"));
+    pn_ui::note(T("Cada lugar tem o seu: vila, mata, deserto, sala, gruta e noite.", "Each place has its own: village, forest, desert, room, cave and night."));
+    {
+        Row r(T("Ligado", "On"), T("Sol com raios, névoa, folhas, areia, poeira e vaga-lumes", "Sun rays, haze, leaves, sand, dust and fireflies"));
+        if (pn_ui::toggle("clima", &g_cfg.climate)) { pn_clima::set_options(g_cfg.climate, g_cfg.climate_light, g_cfg.climate_wind, g_cfg.climate_fights); g_step = 6; }
+    }
+    if (g_cfg.climate) {
+        const auto amount = [](const char *name, const char *help, const char *id, int *v) {
+            Row r(name, help, 0.5f);
+            if (ImGui::SliderInt(id, v, 0, 100, *v ? "%d%%" : T("desligado", "off"))) { pn_clima::set_options(g_cfg.climate, g_cfg.climate_light, g_cfg.climate_wind, g_cfg.climate_fights); g_step = 6; }
+        };
+        amount(T("Luz e névoa", "Light and haze"), T("Sol, raios e a cor de fim de tarde", "Sun, rays and the late afternoon color"), "##climaluz", &g_cfg.climate_light);
+        amount(T("Vento", "Wind"), T("Quantas folhas e quanta areia voam", "How many leaves and how much sand blow by"), "##climavento", &g_cfg.climate_wind);
+        {
+            const char *tones[] = {T("Natural", "Natural"), T("Dourada", "Golden")};
+            int tone = g_cfg.golden;
+            Row late(T("Cor da luz", "Light color"), T("Dourada: fim de tarde, com feixes de sol largos e pontos de luz no ar", "Golden: late afternoon, with broad sunbeams and floating specks of light"), 0.5f);
+            if (pn_ui::segments("cordaluz", &tone, tones, 2)) { g_cfg.golden = tone != 0; pn_clima::set_golden(g_cfg.golden); g_step = 6; }
+        }
+        {
+            Row r(T("Grama 3D", "3D grass"), T("Folhas de verdade no chão verde, balançando com o vento. Precisa de resolução 2x ou mais para cobrir os pés", "Real blades on green ground, swaying in the wind. Needs 2x resolution or more to cover the feet"));
+            if (pn_ui::toggle("grama", &g_cfg.grass)) { pn_clima::set_grass(g_cfg.grass); g_step = 6; }
+        }
+        {
+            Row r(T("Água espelhada", "Mirror water"), T("Lagos e rios com ondas e reflexo, e chakra azul nos pés de quem anda sobre a água. Precisa de resolução 2x ou mais para refletir os personagens", "Lakes and rivers with waves and reflections, and blue chakra under the feet of whoever walks on water. Needs 2x resolution or more to reflect the characters"));
+            if (pn_ui::toggle("agua", &g_cfg.water)) { pn_clima::set_water(g_cfg.water); g_step = 6; }
+        }
+        {
+            const char *names[] = {T("Desligada", "Off"), T("Dinâmica", "Dynamic"), T("Sempre", "Always")};
+            Row wet(T("Chuva", "Rain"), T("Dinâmica: faz sol, as nuvens fecham, chove com raios e trovões e o céu abre de novo. No deserto nunca chove", "Dynamic: sunshine, clouds roll in, rain with lightning and thunder, then it clears. It never rains in the desert"), 0.5f);
+            if (pn_ui::segments("chuva", &g_cfg.rain, names, 3)) { pn_clima::set_rain(g_cfg.rain); g_step = 6; }
+        }
+        Row r(T("Também nas lutas", "In fights too"), T("Desligue se quiser a luta com a luz original", "Turn off to keep the original light in fights"));
+        if (pn_ui::toggle("climalutas", &g_cfg.climate_fights)) { pn_clima::set_options(g_cfg.climate, g_cfg.climate_light, g_cfg.climate_wind, g_cfg.climate_fights); g_step = 6; }
+    }
+    pn_ui::end_card();
+
+    pn_ui::begin_card("personagens", T("Personagens", "Characters"));
+    {
+        const char *names[] = {T("Originais", "Original"), T("Redondos", "Rounder"), T("Mais redondos", "Roundest")};
+        int i = g_cfg.model - 1;
+        Row r(T("Modelos", "Models"), T("Rosto, braços e roupa sem as quinas do PS2, com sombra mais lisa. Pesa mais no processador", "Faces, arms and clothes without the PS2 corners, with smoother shading. Uses more CPU"), 0.5f);
+        if (pn_ui::segments("personagens", &i, names, 3)) { g_cfg.model = i + 1; ps2::pn_modelo::set_level(g_cfg.model); g_step = 6; }
+    }
+    {
+        Row r(T("Luz realista", "Realistic light"), T("Volume, brilho e passagem suave da sombra. Desligada: a sombra chapada de desenho, como no PS2", "Volume, shine and soft shadow edges. Off: the flat cartoon shadow, as on PS2"));
+        if (pn_ui::toggle("luzreal", &g_cfg.real_light)) { ps2::pn_modelo::set_light(g_cfg.real_light); g_step = 6; }
+    }
+    if (g_cfg.real_light) {
+        Row r(T("Materiais", "Materials"), T("Pano com trama e dobras, fios no cabelo, pele macia, couro e metal que reflete o céu", "Woven cloth with folds, hair strands, soft skin, leather and metal that reflects the sky"));
+        if (pn_ui::toggle("materiais", &g_cfg.material)) { ps2::pn_modelo::set_material(g_cfg.material); g_step = 6; }
+    }
+    pn_ui::end_card();
+
+    pn_ui::begin_card("roupa", T("Física da roupa", "Cloth physics"));
+    {
+        Row r(T("Ligada", "On"), T("Faixa, cabelo preso, cachecol e abas da roupa balançam com o vento e o movimento", "Headbands, ponytails, scarves and loose cloth sway with the wind and movement"));
+        if (pn_ui::toggle("roupa", &g_cfg.cloth)) { pn_roupa::set_options(g_cfg.cloth, g_cfg.cloth_force); g_step = 6; }
+    }
+    if (g_cfg.cloth) {
+        Row r(T("Força", "Strength"), T("Quanto o pano balança", "How much the cloth moves"), 0.5f);
+        if (ImGui::SliderInt("##roupaforca", &g_cfg.cloth_force, 10, 100, "%d%%")) { pn_roupa::set_options(g_cfg.cloth, g_cfg.cloth_force); g_step = 6; }
+    }
     pn_ui::end_card();
 
     pn_ui::begin_card("cores", T("Cores", "Colors"));
@@ -1635,6 +1776,16 @@ void page_display() {
             ImGui::AlignTextToFramePadding();
             ImGui::Text(T("A do monitor: %d x %d, %d Hz", "Same as the monitor: %d x %d, %d Hz"), desk.w, desk.h, desk.refresh_rate);
         }
+    }
+    {
+        const char *names[] = {"60", "120", "144", T("Do monitor", "Monitor")};
+        Row r(T("Quadros por segundo", "Frames per second"), T("Acima de 60, o jogo cria os quadros do meio e o movimento fica mais liso. O controle responde cerca de 0,03 s mais tarde", "Above 60, in-between frames are created and motion gets smoother. Controls respond about 0.03 s later"), 0.5f);
+        if (pn_ui::segments("quadros", &g_cfg.screen_rate, names, 4)) apply_rate(g_cfg.screen_rate);
+    }
+    if (const int hz = pn_ritmo::refresh(); g_cfg.screen_rate && hz > 0 && hz < (g_cfg.screen_rate == 2 ? 143 : g_cfg.screen_rate == 1 ? 119 : 75)) {
+        char text[200];
+        std::snprintf(text, sizeof text, T("Este monitor está em %d Hz no Windows e só mostra %d quadros por segundo. Se ele aceitar mais, mude em Configurações > Tela > Tela avançada.", "This monitor is set to %d Hz in Windows and only shows %d frames per second. If it supports more, change it in Settings > Display > Advanced display."), hz, hz);
+        pn_ui::note(text);
     }
     { Row r(T("Sincronização vertical (VSync)", "Vertical sync (VSync)"), T("A imagem não rasga; os quadros acompanham a tela", "No tearing; frames follow the screen")); if (pn_ui::toggle("vsync", &g_cfg.vsync)) apply_vsync(); }
     { Row r(T("Mostrar os quadros por segundo", "Show frames per second")); pn_ui::toggle("fps", &g_cfg.show_fps); }

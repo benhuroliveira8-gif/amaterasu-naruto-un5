@@ -1,6 +1,8 @@
+#include "ps2/pn_clima.hpp"
 #include "pn_texhash.hpp"
 #include "pn_hud.hpp"  // [Projeto N] texturas HD (pacotes do PCSX2)
 #include "gs.hpp"
+#include "ps2/pn_fundo.hpp"
 
 #include "gif.hpp"
 #include "queue.hpp"
@@ -885,6 +887,14 @@ void vertex(std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint8_t f, b
     kick(draw);
 }
 
+// [Projeto N] vertice com material (pn_modelo): o estado do desenho leva a marca, e perde quando chega um vertice comum
+bool g_person = false;
+void mark_person(State &s) {
+    if ((((s.fogcol >> 24) & 1u) != 0) == g_person) return;
+    s.fogcol ^= 1ull << 24;
+    ++g_setup_generation;
+}
+
 void write(std::uint32_t reg, std::uint64_t value) {
     State &s = g_state;
     ++g_writes[reg & 127u];
@@ -903,9 +913,9 @@ void write(std::uint32_t reg, std::uint64_t value) {
     case 0x01: s.rgbaq = value; break;
     case 0x02: s.st = value; break;
     case 0x03: s.uv = value; break;
-    case 0x04: vertex(static_cast<std::uint32_t>(value) & 0xFFFFu, static_cast<std::uint32_t>(value >> 16) & 0xFFFFu,
+    case 0x04: mark_person(s); vertex(static_cast<std::uint32_t>(value) & 0xFFFFu, static_cast<std::uint32_t>(value >> 16) & 0xFFFFu,
                       static_cast<std::uint32_t>(value >> 32) & 0xFFFFFFu, static_cast<std::uint8_t>(value >> 56), true); break;
-    case 0x05: vertex(static_cast<std::uint32_t>(value) & 0xFFFFu, static_cast<std::uint32_t>(value >> 16) & 0xFFFFu,
+    case 0x05: mark_person(s); vertex(static_cast<std::uint32_t>(value) & 0xFFFFu, static_cast<std::uint32_t>(value >> 16) & 0xFFFFu,
                       static_cast<std::uint32_t>(value >> 32), static_cast<std::uint8_t>(s.fog >> 56), true); break;
     case 0x06: case 0x07:
         s.ctx[reg - 6].tex0 = value;
@@ -913,9 +923,9 @@ void write(std::uint32_t reg, std::uint64_t value) {
         break;
     case 0x08: case 0x09: s.ctx[reg - 8].clamp = value; break;
     case 0x0A: s.fog = value; break;
-    case 0x0C: vertex(static_cast<std::uint32_t>(value) & 0xFFFFu, static_cast<std::uint32_t>(value >> 16) & 0xFFFFu,
+    case 0x0C: mark_person(s); vertex(static_cast<std::uint32_t>(value) & 0xFFFFu, static_cast<std::uint32_t>(value >> 16) & 0xFFFFu,
                       static_cast<std::uint32_t>(value >> 32) & 0xFFFFFFu, static_cast<std::uint8_t>(value >> 56), false); break;
-    case 0x0D: vertex(static_cast<std::uint32_t>(value) & 0xFFFFu, static_cast<std::uint32_t>(value >> 16) & 0xFFFFu,
+    case 0x0D: mark_person(s); vertex(static_cast<std::uint32_t>(value) & 0xFFFFu, static_cast<std::uint32_t>(value >> 16) & 0xFFFFu,
                       static_cast<std::uint32_t>(value >> 32), static_cast<std::uint8_t>(s.fog >> 56), false); break;
     case 0x14: case 0x15: s.ctx[reg - 0x14].tex1 = value; break;
     case 0x16: case 0x17: {
@@ -1048,6 +1058,17 @@ void write_packed(std::uint32_t reg, const Reg128 &q) {
     }
     case 0x5: {
         const std::uint64_t v = (q.w[0] & 0xFFFFu) | (static_cast<std::uint64_t>(q.w[1] & 0xFFFFu) << 16) | (static_cast<std::uint64_t>(q.w[2]) << 32);
+        if ((q.w[3] >> 16) == 0x5A5Au) {  // [Projeto N] pn_modelo: material do personagem no lugar da nevoa, so neste vertice
+            const std::uint64_t fog = s.fog;
+            const std::uint64_t own = (fog & 0xFF00000000000000ull) | (static_cast<std::uint64_t>((q.w[0] >> 16) | ((q.w[1] >> 16) << 16)) << 32);
+            if (((s.fogcol ^ own) >> 32) != 0) write(0x3D, (s.fogcol & 0x1FFFFFFu) | own);  // a nevoa de verdade vai com a cor dela
+            s.fog = static_cast<std::uint64_t>((q.w[3] >> 4) & 0xFFu) << 56;
+            g_person = true;
+            write((q.w[3] & 0x8000u) ? 0x0D : 0x05, v);
+            g_person = false;
+            s.fog = fog;
+            break;
+        }
         write(((q.d[1] >> 47) & 1u) ? 0x0D : 0x05, v);
         break;
     }
@@ -1063,6 +1084,8 @@ void write_packed(std::uint32_t reg, const Reg128 &q) {
 }
 
 void write_image(const std::uint8_t *data, std::uint32_t qwords) { feed_image(data, static_cast<std::size_t>(qwords) * 16); }
+
+bool material_ready() { return gpu_on() && !cpu_raster(); }  // [Projeto N] so a placa de video sabe pintar o material
 
 std::atomic<std::uint32_t> g_downloads{0};
 
@@ -1321,9 +1344,11 @@ bool present(const DisplayRegs &r) {
             std::filesystem::create_directories("capturas", ec);
             char name[96];
             std::snprintf(name, sizeof name, "capturas/captura_q%llu.png", static_cast<unsigned long long>(ps2::frame_count()));
-            const bool ok = pn_tex::save_png(name, cw, ch, rgba);
-            std::fprintf(stderr, "[pn-marca] captura %s %ux%u: %s\n", name, cw, ch, ok ? "gravada" : "FALHOU");
-            std::fflush(stderr);
+            pn_fundo::run([file = std::string(name), cw, ch, pixels = std::move(rgba)] {
+                const bool ok = pn_tex::save_png(file, cw, ch, pixels);
+                std::fprintf(stderr, "[pn-marca] captura %s %ux%u: %s\n", file.c_str(), cw, ch, ok ? "gravada" : "FALHOU");
+                std::fflush(stderr);
+            });
         }
     }
     return gpu::present(src);
@@ -1459,6 +1484,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
             presented = true;
             break;
         }
+        case queue::kAir: pn_clima::take(payload); break;
         case queue::kState: serve_state(payload); break;
         case queue::kDownload: {
             std::uintptr_t target;

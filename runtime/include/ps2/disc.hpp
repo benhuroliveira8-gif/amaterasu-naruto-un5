@@ -25,6 +25,7 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
 bool is_open();
 bool read(std::uint32_t sector, std::uint32_t count, void *out);
 bool ready(std::uint32_t sector, std::uint32_t count);
+std::uint64_t taken();  // [Projeto N] bytes que o jogo ja leu do disco
 std::optional<Entry> find(const std::string &path);
 std::uint32_t layer1_start();
 std::uint64_t sector_count();

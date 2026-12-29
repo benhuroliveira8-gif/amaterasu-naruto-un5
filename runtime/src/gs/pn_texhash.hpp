@@ -48,6 +48,9 @@ void all_changed();
 void clut_changed();
 // Diagnostico: a memoria da GPU foi copiada para a CPU (bytes).
 void note_download(std::uint64_t bytes);
+bool name_is_stale();  // o ultimo cached_name pode estar velho
+const std::string *plain_copy(const std::string &name);  // nome da copia 1x; nulo = ainda nao vale a pena
+bool is_plain(const std::string &name);
 void note_mirror_ns(std::uint64_t ns);  // [diagnostico] tempo gasto escrevendo o espelho na CPU
 
 // ---- Substituicao (texturas HD na GPU) ----
@@ -74,7 +77,7 @@ bool has_images();
 bool has_pack();  // so o pacote HD
 // Pede para carregar a versao HD em segundo plano: tw/th = tamanho da textura original em texels,
 // cap = fator maximo de aumento guardado na GPU (a imagem e reduzida se o pacote tiver mais).
-void request(const std::string &name, std::uint32_t tw, std::uint32_t th, std::uint32_t cap, std::uint64_t tex0, std::uint64_t texa);
+void request(const std::string &name, std::uint32_t tw, std::uint32_t th, std::uint32_t cap, std::uint64_t tex0, std::uint64_t texa, std::uint32_t left = 0, std::uint32_t top = 0);
 bool pop_ready(Loaded &out);
 
 }  // namespace pn_hd

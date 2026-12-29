@@ -13,6 +13,7 @@
 namespace pn_ritmo {
 
 void set_window(SDL_Window *window);  // thread da janela, de tempos em tempos: monitor e taxa da tela
+int refresh();                         // Hz do monitor onde a janela esta; 0 = ainda nao sei
 void sleep_until(std::uint64_t counter, bool (*stop)());
 
 class Clock {
@@ -29,6 +30,13 @@ private:
     unsigned late_ = 0, reports_ = 0;
     std::mutex mutex_;  // o resumo final sai da thread da janela
     double worst_ = 0.0;
+    void blame(double ms, bool late);  // de onde veio o atraso
+    std::uint64_t seen_us_[9] = {};
+    double seen_wait_[3] = {};
+    std::uint32_t seen_tasks_ = 0;
+    unsigned shown_ = 0;
+    unsigned blames_[12] = {};
+    double costs_[12] = {};
 };
 
 // Fila de som com o tamanho certo: entra mais ou menos rapido do que toca, sem estalo e sem atraso acumulado.

@@ -124,6 +124,7 @@ const Vertex *adjust(const State &s, const Vertex *v, int count, Vertex (&copy)[
     }
     if (textured && (c.tex0 & 0x3FFFu) == 0x3800u && uv) {
         g_scene = true;
+        g_started = false;  // a foto do jutsu vem entre dois brilhos: depois dela ainda e a luta, nao a interface
         return v;
     }
     if (!g_scene) return v;
@@ -134,6 +135,8 @@ const Vertex *adjust(const State &s, const Vertex *v, int count, Vertex (&copy)[
         lo = std::min(lo, x[i]);
         hi = std::max(hi, x[i]);
     }
+    // borda da foto do jutsu: recortada numa faixa da tela. Fica no lugar, como a foto
+    if (!g_started && recent(g_battle) && ((c.scissor >> 48) & 0x7FFu) - ((c.scissor >> 32) & 0x7FFu) < 400u) return v;
     if (uv && textured) g_started = true;
     if (!g_started || (lo <= 0.5f && hi >= 511.0f)) return v;  // cenario, ou fundo de tela inteira
     float top = 1e9f, bottom = -1e9f;
